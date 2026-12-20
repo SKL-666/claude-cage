@@ -357,24 +357,38 @@ cage_install_tool_package() {
       ;;
     codex)
       export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
+      mkdir -p "$HOME/.local/bin"
       npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @openai/codex </dev/null
-      "$HOME/.local/bin/codex" --version || true
+      "$HOME/.local/bin/codex" --version </dev/null
       exit 0
       ;;
     claudecodeui)
       export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
+      mkdir -p "$HOME/.local/bin"
       npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @cloudcli-ai/cloudcli </dev/null
+      if [ -x "$HOME/.local/bin/cloudcli" ]; then
+        "$HOME/.local/bin/cloudcli" --version </dev/null >/dev/null 2>&1 || "$HOME/.local/bin/cloudcli" --help </dev/null >/dev/null
+      elif [ -x "$HOME/.local/bin/claude-code-ui" ]; then
+        "$HOME/.local/bin/claude-code-ui" --version </dev/null >/dev/null 2>&1 || "$HOME/.local/bin/claude-code-ui" --help </dev/null >/dev/null
+      else
+        echo "claudecodeui binary (cloudcli / claude-code-ui) missing after install" >&2
+        exit 1
+      fi
       exit 0
       ;;
     agy)
-      export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
+      mkdir -p "$HOME/.local/bin"
       if [ -n "${AGY_INSTALL_CMD:-}" ]; then
         sh -ec "$AGY_INSTALL_CMD" </dev/null
-      elif [ -n "${AGY_NPM_PACKAGE:-}" ]; then
-        npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global "$AGY_NPM_PACKAGE" </dev/null
       else
-        npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @antigravity/cli </dev/null
+        AGY_INSTALLER_URL="${AGY_INSTALLER_URL:-https://antigravity.google/cli/install.sh}"
+        agy_tmp="$(mktemp)"
+        curl -fsSL "$AGY_INSTALLER_URL" -o "$agy_tmp"
+        rm -f "$HOME/.local/bin/agy"
+        bash "$agy_tmp" --dir "$HOME/.local/bin" </dev/null || { rc=$?; rm -f "$agy_tmp"; exit "$rc"; }
+        rm -f "$agy_tmp"
       fi
+      "$HOME/.local/bin/agy" --version </dev/null
       exit 0
       ;;
     chrome)

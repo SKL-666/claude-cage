@@ -109,6 +109,7 @@ func TestTokenUsageAndToolsEntryNeedOnlyAGuest(t *testing.T) {
 // Drive the plugin page handler and the same profile writer used at startup.
 func TestHostModeSwitchPublishesClientPermissions(t *testing.T) {
 	s := testServer(t)
+	s.allowHostCommands = true // Legacy upstream host-command switch test
 	guest := newLocalGuest(t)
 	s.preferences.HostPluginsOff = desktopclient.HostCommandsPlugin
 	change := func(body string) map[string][]string {

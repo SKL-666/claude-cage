@@ -42,24 +42,41 @@ type networkRecovery struct {
 const wakeRecoveryWindow = 60 * time.Second
 
 func (s *Server) wakeSignal() <-chan struct{} {
+	return s.wakeSafetySignal()
+}
+
+func (s *Server) wakeSafetySignal() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.wakeNotify == nil {
-		s.wakeNotify = make(chan struct{}, 1)
+	if s.wakeSafetyNotify == nil {
+		s.wakeSafetyNotify = make(chan struct{}, 1)
 	}
-	return s.wakeNotify
+	return s.wakeSafetyNotify
+}
+
+func (s *Server) wakeNetworkSignal() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.wakeNetworkNotify == nil {
+		s.wakeNetworkNotify = make(chan struct{}, 1)
+	}
+	return s.wakeNetworkNotify
 }
 
 func (s *Server) notifyWake() {
 	s.mu.Lock()
-	ch := s.wakeNotify
+	safetyCh := s.wakeSafetyNotify
+	networkCh := s.wakeNetworkNotify
+	legacyCh := s.wakeNotify
 	s.mu.Unlock()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- struct{}{}:
-	default:
+	for _, ch := range []chan struct{}{safetyCh, networkCh, legacyCh} {
+		if ch == nil {
+			continue
+		}
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 

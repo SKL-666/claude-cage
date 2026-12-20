@@ -49,6 +49,8 @@ func (s *Server) promoteMobileConversation(ctx context.Context, id string) error
 		// Match the login environment and project of the original mobile turn.
 		body := "exec 1>&3 3>&-; cd -- " + shellescape.Quote(guestPath(record.Workspace)) + " && exec " + shellescape.QuoteCommand(args)
 		command := "exec /bin/bash -c " + shellescape.Quote("exec 3>&1 1>&2; exec /bin/bash -lc "+shellescape.Quote(body))
+		plan := s.sessionIsolationPlan(record.Workspace)
+		command = wrapProjectIsolationPlan(plan, command)
 		check, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		command, err = s.routeAccountCommand(check, selection.ID, command)

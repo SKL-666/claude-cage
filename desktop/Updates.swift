@@ -637,7 +637,7 @@ final class CageAppUpdater {
         self.onChange = onChange; self.quit = quit; self.reconnect = reconnect
         self.readTeam = readTeam ?? { try CageUpdateFiles.signingInfo(resolved, bundle: true, currentApp: true) }
         self.canUpgradeUnsigned = canUpgradeUnsigned ?? {
-            guard ProcessInfo.processInfo.environment["CAGE_DISABLE_OFFICIAL_UPGRADE"] != "1" else { return false }
+            guard ProcessInfo.processInfo.environment["CAGE_ALLOW_OFFICIAL_UPGRADE"] == "1" else { return false }
             guard CageUpdateFiles.isInstalledApplicationsPath(resolved) else { return false }
             return (try? CageUpdateFiles.verifyUnsignedAppIdentity(resolved)) != nil
         }

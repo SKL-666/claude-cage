@@ -291,6 +291,7 @@ func TestHostModeAlwaysGrantCoversArbitraryDirsFilesAndLongCommands(t *testing.T
 
 func TestConfirmedHostModeSwitchAndRevoke(t *testing.T) {
 	s := testServer(t)
+	s.allowHostCommands = true // Legacy upstream host-command switch test
 	s.preferences.HostPluginsOff = desktopclient.HostCommandsPlugin
 	change := func(body string) {
 		t.Helper()
@@ -326,6 +327,7 @@ func TestConfirmedHostModeSwitchAndRevoke(t *testing.T) {
 
 func TestFailedHostModeEnableRestoresPreferencesAndGrant(t *testing.T) {
 	s := testServer(t)
+	s.allowHostCommands = true // Legacy upstream host-command switch test
 	s.ready = true
 	s.preferences.HostTools = false
 	s.preferences.HostPluginsOff = desktopclient.HostCommandsPlugin

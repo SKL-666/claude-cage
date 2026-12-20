@@ -3,7 +3,6 @@
 package workbench
 
 import (
-	"path/filepath"
 	"runtime"
 	"syscall"
 
@@ -28,16 +27,11 @@ var sshTrustedOwner uint32 = 0
 // sshExecutable is the first trusted OpenSSH client, as an absolute path with
 // its symlinks resolved, or "" when the host has none.
 func sshExecutable() string {
-	for _, dir := range sshSearchDirs {
-		if path, ok := host.TrustedExecutable(filepath.Join(dir, "ssh"), sshTrustedOwner); ok {
-			return path
-		}
-	}
-	return ""
+	return host.TrustedSSHExecutableIn(sshSearchDirs, sshTrustedOwner)
 }
 
 func sshEnvironment() []string {
-	return []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C", "LC_ALL=C", "TERM=xterm-256color"}
+	return host.FilteredSSHEnvironment()
 }
 func defaultKeyboard() string {
 	if runtime.GOOS == "darwin" {

@@ -77,6 +77,9 @@ func (s *Server) mobileRunner(prefix []string, accountID string) cliconversation
 			login, "cage-mobile-cli", guestPath(workspace)}
 		argv = append(argv, mobileIdentityCommand(prefix, args)...)
 		command := "exec " + shellescape.QuoteCommand(argv)
+		allowed := append([]string{workspace}, directories...)
+		plan := s.sessionIsolationPlan(allowed...)
+		command = wrapProjectIsolationPlan(plan, command)
 		if accountID != "" {
 			command, err = s.routeAccountCommand(ctx, accountID, command)
 			if err != nil {

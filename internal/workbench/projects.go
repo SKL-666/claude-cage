@@ -18,8 +18,10 @@ import (
 	"al.essio.dev/pkg/shellescape"
 	"github.com/lima-vm/sshocker/pkg/reversesshfs"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 // connectProject is the shared project entry point. Callers hold the lifecycle
@@ -144,6 +146,7 @@ type projectShare struct {
 	stopped   bool
 	watcher   *projectFileWatcher
 	virtiofs  bool
+	mountType string
 }
 
 func (p *projectShare) attachWatcher(w *projectFileWatcher) {
@@ -273,17 +276,23 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 		return err
 	}
 
-	// Prefer native virtiofs mount when already provided by Apple Virtualization.framework:
-	// zero SFTP cache delay and zero duplicate FUSE transport.
-	if s.verifyNativeVirtioFSMount(ctx, guestPath(path), guestPath(probe.Name()), challenge) {
-		share := &projectShare{virtiofs: true}
-		s.mu.Lock()
-		if s.projectShares == nil {
-			s.projectShares = map[string]*projectShare{}
+	// Respect project_mount_mode: "auto" tries virtiofs then falls back to
+	// reverse-sshfs; "virtiofs" refuses silent fallback; "reverse-sshfs" skips virtiofs.
+	mountMode := cage.ProjectMountMode(s.profile)
+	if mountMode != "reverse-sshfs" {
+		if s.verifyNativeVirtioFSMount(ctx, guestPath(path), guestPath(probe.Name()), challenge) {
+			share := &projectShare{virtiofs: true, mountType: "virtiofs"}
+			s.mu.Lock()
+			if s.projectShares == nil {
+				s.projectShares = map[string]*projectShare{}
+			}
+			s.projectShares[path] = share
+			s.mu.Unlock()
+			return nil
 		}
-		s.projectShares[path] = share
-		s.mu.Unlock()
-		return nil
+		if mountMode == "virtiofs" {
+			return fmt.Errorf("项目 %s 未以 virtiofs 挂载；严格 virtiofs 模式拒绝静默降级为 reverse-sshfs。请在设置中选择此项目后重启环境，或将项目挂载模式改为 auto", path)
+		}
 	}
 
 	mount := containerenv.NewShareMount(s.profile, guestPath(path))
@@ -306,6 +315,7 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	if err != nil {
 		return err
 	}
+	share.mountType = "reverse-sshfs"
 	for {
 		if _, err = s.guest(ctx, "mountpoint -q "+shellescape.Quote(guestPath(path))+" && test \"$(cat "+shellescape.Quote(guestPath(probe.Name()))+")\" = "+shellescape.Quote(challenge)); err == nil {
 			break
@@ -322,10 +332,11 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	}
 	if cache {
 		// Fallback path (reverse-sshfs with 20s kernel cache): watch host edits
-		// with 100ms debounce and invalidate guest dentries via guestSession so
-		// host changes become visible in <300ms while keeping unified dependency trees.
+		// with bounded debounce/max-wait and trigger guest cache invalidation.
 		if watcher, watchErr := startProjectFileWatcher(path, projectWatchDebounce, s.invalidateGuestProjectCache); watchErr == nil {
 			share.attachWatcher(watcher)
+		} else {
+			diagnostics.Log("warn", "project-sync", fmt.Sprintf("watcher failed for %s: %v", path, watchErr))
 		}
 	}
 	s.mu.Lock()
@@ -343,6 +354,11 @@ func (s *Server) verifyNativeVirtioFSMount(ctx context.Context, target, probeGue
 	return err == nil
 }
 
+var (
+	projectCacheInvalidateMu   sync.Mutex
+	projectCacheLastInvalidate time.Time
+)
+
 func (s *Server) invalidateGuestProjectCache(ctx context.Context, _ []string) {
 	s.mu.Lock()
 	ready := s.ready && !s.closing
@@ -350,7 +366,36 @@ func (s *Server) invalidateGuestProjectCache(ctx context.Context, _ []string) {
 	if !ready {
 		return
 	}
-	_, _ = s.link().Quick(ctx, "echo 2 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null")
+	projectCacheInvalidateMu.Lock()
+	now := time.Now()
+	if !projectCacheLastInvalidate.IsZero() && now.Sub(projectCacheLastInvalidate) < 500*time.Millisecond {
+		projectCacheInvalidateMu.Unlock()
+		return
+	}
+	projectCacheLastInvalidate = now
+	projectCacheInvalidateMu.Unlock()
+	if _, err := s.link().Quick(ctx, "echo 2 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"); err != nil && ctx.Err() == nil {
+		diagnostics.Log("warn", "project-sync", "drop_caches invalidation failed: "+err.Error())
+	}
+}
+
+func (s *Server) projectMountTypesLocked() map[string]string {
+	out := map[string]string{}
+	for path, share := range s.projectShares {
+		if share == nil {
+			continue
+		}
+		mt := share.mountType
+		if mt == "" {
+			if share.virtiofs {
+				mt = "virtiofs"
+			} else {
+				mt = "reverse-sshfs"
+			}
+		}
+		out[path] = mt
+	}
+	return out
 }
 
 // projectFileCacheSeconds is how long the guest may answer from what it

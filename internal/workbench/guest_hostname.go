@@ -33,6 +33,7 @@ type hostnameChange struct {
 	GuestHostname     string
 	Target            string
 	GuestWriteStarted bool
+	BrowserWasActive  bool
 	Verified          bool
 }
 
@@ -114,9 +115,13 @@ func (s *Server) changeGuestHostname(expected, target string) error {
 	if strings.EqualFold(old, target) {
 		return errors.New("新主机名与当前主机名相同")
 	}
+	browserActive := false
+	if out, stateErr := s.guest(ctx, "systemctl is-active browser-session.service 2>/dev/null || true"); stateErr == nil && strings.TrimSpace(string(out)) == "active" {
+		browserActive = true
+	}
 	change := hostnameChange{
 		Instance: instance, IdentityUUID: info.Identity.UUID, ProfileHostname: profile.Hostname, IdentityHostname: info.Identity.Hostname,
-		GuestHostname: old, Target: target,
+		GuestHostname: old, Target: target, BrowserWasActive: browserActive,
 	}
 	if err := writePrivate(s.hostnameChangePath(), change); err != nil {
 		return fmt.Errorf("无法保存原主机名配置: %w", err)
@@ -156,7 +161,7 @@ func (s *Server) applyHostnameChange(ctx context.Context, profile *guestprofile.
 	if err := s.startHostnameEnvironment(); err != nil {
 		return fmt.Errorf("启动 Cage 环境失败: %w", err)
 	}
-	if err := s.verifyGuestHostname(ctx, change.Target, true); err != nil {
+	if err := s.verifyGuestHostname(ctx, change.Target, true, change.BrowserWasActive); err != nil {
 		return err
 	}
 	completed := *change
@@ -197,7 +202,7 @@ func (s *Server) recoverHostnameChange() error {
 				return fmt.Errorf("启动 Cage 环境失败: %w", err)
 			}
 		}
-		if err := s.verifyGuestHostname(ctx, change.Target, true); err != nil {
+		if err := s.verifyGuestHostname(ctx, change.Target, true, change.BrowserWasActive); err != nil {
 			return err
 		}
 		return s.finishHostnameChange(ctx, change)
@@ -219,8 +224,10 @@ func (s *Server) rollbackHostnameChange(change hostnameChange) error {
 				return fmt.Errorf("恢复 Cage 环境失败: %w", err)
 			}
 		}
-		if err := s.startFirefoxAfterHostname(ctx); err != nil {
-			return err
+		if change.BrowserWasActive {
+			if err := s.startFirefoxAfterHostname(ctx); err != nil {
+				return err
+			}
 		}
 		return os.Remove(s.hostnameChangePath())
 	}
@@ -256,15 +263,17 @@ func (s *Server) rollbackHostnameChange(change hostnameChange) error {
 		if err := s.runGuestHostnameScript(ctx, "restore", change); err != nil {
 			return fmt.Errorf("恢复来宾主机名失败: %w", errors.Join(err, startErr))
 		}
-		if err := s.startFirefoxAfterHostname(ctx); err != nil {
-			return errors.Join(err, startErr)
+		if change.BrowserWasActive {
+			if err := s.startFirefoxAfterHostname(ctx); err != nil {
+				return errors.Join(err, startErr)
+			}
 		}
 		startErr = s.startHostnameEnvironment()
 	}
 	if startErr != nil {
 		return fmt.Errorf("恢复后启动 Cage 环境失败: %w", startErr)
 	}
-	if err := s.verifyGuestHostname(ctx, change.GuestHostname, false); err != nil {
+	if err := s.verifyGuestHostname(ctx, change.GuestHostname, false, change.BrowserWasActive); err != nil {
 		return err
 	}
 	return s.finishHostnameChange(ctx, change)
@@ -316,10 +325,13 @@ func (s *Server) readGuestHostname(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-func (s *Server) verifyGuestHostname(ctx context.Context, want string, verifyStatic bool) error {
+func (s *Server) verifyGuestHostname(ctx context.Context, want string, verifyStatic, requireBrowser bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	command := "systemctl is-active --quiet browser-session.service && hostname"
+	command := "hostname"
+	if requireBrowser {
+		command = "systemctl is-active --quiet browser-session.service && hostname"
+	}
 	wantOutput := want
 	if verifyStatic {
 		command += " && cat /etc/hostname"

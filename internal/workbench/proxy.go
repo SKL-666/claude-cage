@@ -60,7 +60,7 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	blocked := p.BlockedNodes()
+	blocked := p.BlockedNodesForProfile(s.profile)
 	sources := []any{}
 	for _, src := range p.Sources {
 		nodes := []any{}
@@ -138,11 +138,11 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 	if coreErr != nil {
 		coreError = coreErr.Error()
 	}
-	route, routeErr := p.Route()
+	route, routeErr := p.RouteForProfile(s.profile)
 	if route == nil {
 		route = append([]string{}, p.Chain...)
 	}
-	routeHops, hopErr := p.ResolveRoute()
+	routeHops, hopErr := p.ResolveRouteForProfile(s.profile)
 	if hopErr != nil {
 		routeHops = make([]managedproxy.ResolvedHop, 0, len(p.RouteHops))
 		for _, hop := range p.RouteHops {
@@ -406,7 +406,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	if action == "select" || action == "restart" || action == "route" {
 		if action == "route" {
 			if len(in.Hops) > 0 {
-				if err := p.SetRouteHops(in.Hops); err != nil {
+				if err := p.SetRouteHopsForProfile(s.profile, in.Hops); err != nil {
 					return err
 				}
 			} else {
@@ -422,7 +422,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 				if len(p.Chain) == 1 {
 					p.Chain = nil
 				}
-				if _, err := p.Route(); err != nil {
+				if _, err := p.RouteForProfile(s.profile); err != nil {
 					return err
 				}
 			}
@@ -446,7 +446,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 		return s.applyProxy(p, cfg, proxyApplyOptions{resumeVersion: resumeVersion, selectExit: action != "restart"})
 	}
-	_, oldRouteErr := p.Route()
+	_, oldRouteErr := p.RouteForProfile(s.profile)
 	migrating := errors.Is(oldRouteErr, managedproxy.ErrLocalProxyNode)
 	index := -1
 	for i, src := range p.Sources {
@@ -884,7 +884,7 @@ func (s *Server) proxyDelay(w http.ResponseWriter, r *http.Request) {
 			requestError(w, errors.New("节点不存在"))
 			return
 		}
-		if reason := p.BlockedNodes()[in.NodeID]; reason != "" {
+		if reason := p.BlockedNodesForProfile(s.profile)[in.NodeID]; reason != "" {
 			requestError(w, errors.New(reason))
 			return
 		}
@@ -928,7 +928,7 @@ func (s *Server) proxyDelay(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	blocked := p.BlockedNodes()
+	blocked := p.BlockedNodesForProfile(s.profile)
 	results := make([]proxyDelayResult, len(in.NodeIDs))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -1129,7 +1129,7 @@ func (s *Server) checkProxyHealthWith(runningStage func(context.Context, string,
 	stage := ""
 	if err != nil {
 		stage = "store.load"
-	} else if _, routeErr := p.Route(); errors.Is(routeErr, managedproxy.ErrLocalProxyNode) {
+	} else if _, routeErr := p.RouteForProfile(s.profile); errors.Is(routeErr, managedproxy.ErrLocalProxyNode) {
 		reason = routeErr.Error()
 		stage = "route.local_node"
 	} else if s.proxyStore.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision) != nil {

@@ -698,19 +698,19 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		// Only the managed official launch can carry --worktree.
 		return nil, errTerminalWorktreeLauncher
 	}
-	if selection.ID != "" {
-		script, err = s.routeAccountCommand(s.lifetimeContext(), selection.ID, script)
-		if err != nil {
-			return nil, err
-		}
-	}
 	if workspace != "" && !isClientMountPath(workspace) {
 		allowed := []string{workspace}
 		if folders, folderErr := s.projectFolders(workspace); folderErr == nil {
 			allowed = append(allowed, folders...)
 		}
-		maskPaths := s.sessionMaskGuestPaths(allowed...)
-		script = wrapProjectMountNamespace(maskPaths, script)
+		plan := s.sessionIsolationPlan(allowed...)
+		script = wrapProjectIsolationPlan(plan, script)
+	}
+	if selection.ID != "" {
+		script, err = s.routeAccountCommand(s.lifetimeContext(), selection.ID, script)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cmd := s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", script)
 	if input.requestContext != nil {

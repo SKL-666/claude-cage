@@ -331,7 +331,7 @@ func (s *Store) importSourceWithLoopbackPort(name, rawURL string, data []byte, i
 		if s.Sources[i].ID == id {
 			retainRealityOverrides(s.Sources[i].Nodes, src.Nodes)
 			if len(s.RouteHops) > 0 {
-				nextHops, pruned, err := s.refreshRouteHopsForSource(i, src)
+				nextHops, pruned, err := s.refreshRouteHopsForSource(i, src, allowedLoopbackPort)
 				var removed *RouteRemovedError
 				if dropRoute && errors.As(err, &removed) {
 					s.Sources[i] = src
@@ -347,7 +347,7 @@ func (s *Store) importSourceWithLoopbackPort(name, rawURL string, data []byte, i
 			}
 			// Refresh must retain every hop of the saved route, including legacy
 			// node-level dialers. A partial import cannot shorten a working chain.
-			route, routeErr := s.Route()
+			route, routeErr := s.route(s.blockedNodesWithLoopbackPort(allowedLoopbackPort))
 			if s.Selected != "" && routeErr != nil && !errors.Is(routeErr, ErrLocalProxyNode) {
 				return 0, routeErr
 			}

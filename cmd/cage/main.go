@@ -93,6 +93,10 @@ cage run COMMAND   Execute a command in the shared environment: from the current
                    the command fails and the environment keeps running
 cage stop          Stop the local environment, its tasks, proxy and background service
 cage list          List this cage profile's VMs
+cage ui            Forward the guest claudecodeui Web UI over local loopback only
+                   [--port 1024-65535] [--project DIR] [--status | --stop | --no-start]
+cage prune         Clean guest regenerable caches (safe defaults; --dry-run,
+                   --containers, --volumes, --logs opt in explicitly)
 cage doctor        Diagnose the VM
 cage diagnostics --json PATH.zip   Export a redacted diagnostic bundle
 cage version       Print this build's version. --min VERSION fails if older
@@ -279,7 +283,7 @@ func run() int {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if action == "run" || action == "run-by-name" {
-			releaseAwake := startCLIKeepAwake(ctx)
+			releaseAwake := startCLIKeepAwake(ctx, filepath.Dir(path))
 			defer releaseAwake()
 		}
 		code, err := workbench.HostCLIWithOptions(ctx, path, action, parameters, options, os.Stdin, os.Stdout, os.Stderr)
@@ -713,8 +717,8 @@ func containerInstallScript(kind string) (string, error) {
 		return cage.GuestSetup, nil
 	case "tools":
 		script := "set -e\nexport CLAUDE_CAGE=1\n" + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.APTBootstrapScript + "\n" + cage.ToolInstallPrelude()
-		enabled := map[string]bool{"NODE": true, "PYTHON": true, "FIREFOX": true, "GH": true, "CLAUDE": true, "CODE_SERVER": true}
-		for _, name := range []string{"PYTHON", "NODE", "RUBY", "RUST", "GOLANG", "DOCKER", "FIREFOX", "GH", "CLAUDE", "OPENCODE", "CODEX", "VIBE", "PI", "CODE_SERVER", "CODE_CLAUDE", "CODE_OPENCODE", "CODE_CODEX", "CODE_VIBE", "MCP_PLAYWRIGHT"} {
+		enabled := map[string]bool{"NODE": true, "PYTHON": true, "FIREFOX": true, "GH": true, "CLAUDE": true, "CODE_SERVER": true, "CODEX": true, "AGY": true, "CLAUDECODEUI": true}
+		for _, name := range []string{"PYTHON", "NODE", "RUBY", "RUST", "GOLANG", "DOCKER", "FIREFOX", "GH", "CLAUDE", "OPENCODE", "CODEX", "AGY", "CLAUDECODEUI", "CHROME", "ROUTE_A", "VIBE", "PI", "CODE_SERVER", "CODE_CLAUDE", "CODE_OPENCODE", "CODE_CODEX", "CODE_VIBE", "MCP_PLAYWRIGHT"} {
 			value := "0"
 			if enabled[name] {
 				value = "1"
@@ -855,7 +859,7 @@ func relay(configPath, kind string) int {
 		}
 		profile := filepath.Dir(configPath)
 		runtimePath := filepath.Join(managedproxy.Dir(profile), "config.yaml")
-		if _, err := managedproxy.BoundInterface(runtimePath); err != nil {
+		if _, err := managedproxy.BoundInterfaceForProfile(profile, runtimePath); err != nil {
 			return fail(err)
 		}
 		cmd = exec.Command(core, "-d", managedproxy.Dir(profile), "-f", runtimePath)

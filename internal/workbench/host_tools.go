@@ -207,7 +207,7 @@ func (s *Server) startHostTools(serving bool) error {
 		}
 	}
 	var plugins []hostbridge.Plugin
-	if !slices.Contains(off, desktopclient.HostCommandsPlugin) {
+	if s.allowHostCommands && !slices.Contains(off, desktopclient.HostCommandsPlugin) {
 		plugins = append(plugins, hostbridge.Command{
 			Dirs:          s.hostToolDirs,
 			DefaultDir:    s.hostActiveProjectDir,
@@ -235,8 +235,9 @@ func (s *Server) startHostTools(serving bool) error {
 	tools := &hostTools{cancel: cancel, ctx: ctx, done: make(chan struct{}), control: control, plugins: external, jobs: jobs,
 		problems: problems, pluginProblems: pluginProblems, missingPrograms: missingPrograms, serving: serving, awaitingUnlock: awaitingUnlock}
 	s.stopSecretPluginsOnLock(tools)
-	if !serving {
-		// Nothing is served and nothing forwarded; done only marks the end.
+	if !serving || (!s.allowHostCommands && len(plugins) == 0) {
+		// Nothing is served and nothing forwarded; never open a reverse SSH
+		// tunnel into the guest when no allowed host plugin is active.
 		close(tools.done)
 		s.mu.Lock()
 		s.hostTools = tools
@@ -448,13 +449,19 @@ func (s *Server) closeHostTools() {
 	}
 }
 
-// hostProtectedDirs are this application's own profile directories that
-// computer-wide host tools must never access directly.
+// hostProtectedDirs are sensitive host directories (profile and credential
+// stores) that computer-wide host tools must never access directly.
 func (s *Server) hostProtectedDirs() []string {
-	if strings.TrimSpace(s.profile) == "" {
-		return nil
+	var dirs []string
+	if strings.TrimSpace(s.profile) != "" {
+		dirs = append(dirs, s.profile)
 	}
-	return []string{s.profile}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, sub := range []string{".ssh", ".aws", ".gnupg", ".cc-switch", ".claude", ".codex", ".gemini"} {
+			dirs = append(dirs, filepath.Join(home, sub))
+		}
+	}
+	return dirs
 }
 
 // hostToolDirs are the folders the user opened as projects, the current one

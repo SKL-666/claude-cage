@@ -17,6 +17,7 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/controlapi"
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
@@ -588,7 +589,7 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 	if err != nil {
 		return err
 	}
-	loc, probeErr := probeEnvironmentLocation(ctx, cfg, preferences)
+	loc, probeErr := probeEnvironmentLocation(cage.WithColdStartProbe(ctx), cfg, preferences)
 	if s.operationContext().Err() != nil {
 		return s.operationContext().Err()
 	}
@@ -851,18 +852,31 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	}
 	wasReady := vmAlive(s.profile, s.environmentDir())
 	s.mu.Unlock()
-	changed := old != v.Config || oldPrefs.AutoTimezone != v.Preferences.AutoTimezone || oldPrefs.AutoLanguage != v.Preferences.AutoLanguage
+	changed := old != v.Config ||
+		oldPrefs.AutoTimezone != v.Preferences.AutoTimezone ||
+		oldPrefs.AutoLanguage != v.Preferences.AutoLanguage ||
+		oldPrefs.EnableGuestBrowser != v.Preferences.EnableGuestBrowser ||
+		oldPrefs.ProjectMountMode != v.Preferences.ProjectMountMode ||
+		oldPrefs.EnableAgentKitMount != v.Preferences.EnableAgentKitMount ||
+		oldPrefs.AgentKitAgentsMD != v.Preferences.AgentKitAgentsMD ||
+		oldPrefs.AgentKitSkillsDir != v.Preferences.AgentKitSkillsDir
 	oldEgress := oldPrefs.EgressInterface
 	newEgress := v.Preferences.EgressInterface
 	if newEgress != "" && newEgress != oldEgress {
-		canonical, egressErr := managedproxy.ChooseEgressInterface(s.operationContext(), newEgress, physicalProxyInterface)
+		trustedUtun, normErr := managedproxy.NormalizeTrustedUtunInterfaces(v.Preferences.TrustedUtunInterfaces)
+		if normErr != nil {
+			return normErr
+		}
+		canonical, egressErr := managedproxy.ChooseEgressInterfaceWithOptions(s.operationContext(), newEgress, trustedUtun, physicalProxyInterface)
 		if egressErr != nil {
 			return egressErr
 		}
 		newEgress = canonical
 		v.Preferences.EgressInterface = canonical
 	}
-	egressChanged := oldEgress != newEgress
+	egressChanged := oldEgress != newEgress ||
+		oldPrefs.TrustedUtunInterfaces != v.Preferences.TrustedUtunInterfaces ||
+		oldPrefs.LocalUpstreamProxy != v.Preferences.LocalUpstreamProxy
 	var pendingStaticDraftErr error
 	if changed && validate && old.RequireManagedProxy(s.profile) == nil {
 		s.setMessage("正在验证新出口，现有环境保持运行…")
@@ -988,10 +1002,18 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	if cancelClipboard != nil {
 		cancelClipboard()
 	}
-	if !changed && ready && oldPrefs.ClaudeDefaultMode != v.Preferences.ClaudeDefaultMode && v.Preferences.ClaudeDefaultMode != "" {
+	oldEffectiveMode := controlapi.EffectiveClaudeDefaultMode(oldPrefs.ClaudeDefaultMode)
+	newEffectiveMode := controlapi.EffectiveClaudeDefaultMode(v.Preferences.ClaudeDefaultMode)
+	if !changed && ready && oldEffectiveMode != newEffectiveMode {
 		ctx, cancel := s.controlContext()
-		_, _ = s.guest(ctx, "if [ -x /usr/local/libexec/set-claude-mode ]; then sudo -n /usr/local/libexec/set-claude-mode "+shellescape.Quote(v.Preferences.ClaudeDefaultMode)+"; fi")
+		out, modeErr := s.guest(ctx, "sudo -n /usr/local/libexec/set-claude-mode "+shellescape.Quote(newEffectiveMode))
 		cancel()
+		if modeErr != nil {
+			return fmt.Errorf("设置已保存，但更新客机 Claude 权限策略失败：%w", modeErr)
+		}
+		if actual := strings.TrimSpace(string(out)); actual != newEffectiveMode {
+			return fmt.Errorf("设置已保存，但客机 Claude 权限策略读回不一致：期望 %s，实际 %s", newEffectiveMode, actual)
+		}
 	}
 	s.jobs.execution().settingsSaved()
 	if changed && wasReady {
@@ -1063,7 +1085,7 @@ func (s *Server) monitorNetworkTick(observed proxyInterfaceObservation, timing *
 func (s *Server) monitorNetwork(ctx context.Context) {
 	routeChanges, unsubscribe := managedproxy.SubscribeRouteChanges()
 	defer unsubscribe()
-	runMonitorRoundsWithEvents(ctx, s.wakeSignal(), routeChanges, 150*time.Millisecond, func(skipped *int) { s.runNetworkMonitorTick(ctx, skipped) })
+	runMonitorRoundsWithEvents(ctx, s.wakeNetworkSignal(), routeChanges, 150*time.Millisecond, func(skipped *int) { s.runNetworkMonitorTick(ctx, skipped) })
 }
 
 const monitorRoundInterval = 5 * time.Second

@@ -66,7 +66,7 @@ func (s *Server) startMonitors() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		lastSleepCheck := time.Now().Round(0)
-		wake := s.wakeSignal()
+		wake := s.wakeSafetySignal()
 		for ctx.Err() == nil {
 			nowWall := time.Now().Round(0)
 			if !lastSleepCheck.IsZero() && nowWall.Sub(lastSleepCheck) > 20*time.Second {

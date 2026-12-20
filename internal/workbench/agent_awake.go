@@ -220,7 +220,6 @@ func (s *Server) sampleAgentAwake(ctx context.Context) agentAwakeSample {
 		now := time.Now()
 		s.terminals.applyAwakeTerminals(&sample.Snapshot, sample.Terminals, now)
 		sample.Tasks = append(sample.Tasks, s.mobileCLI.awakeTasks(now)...)
-		sample.Tasks = append(sample.Tasks, s.hostCLIActiveTasks()...)
 		sample.Tasks = append(sample.Tasks, s.terminals.recentActivityTasks(now, sessionIdleReleaseTimeout)...)
 		sample.Tasks = append(sample.Tasks, s.egressActivityTasks(ctx, now, sessionIdleReleaseTimeout)...)
 		sample.Tasks = dedupeAwakeTasks(sample.Tasks)
@@ -255,7 +254,7 @@ func (s *Server) egressActivityTasks(ctx context.Context, now time.Time, idleWin
 	if err != nil || state.Mode != cage.GateOpen || state.RunID == "" {
 		return nil
 	}
-	if state.Connections > 0 || (!state.LastActivity.IsZero() && now.Sub(state.LastActivity) < idleWindow) {
+	if !state.LastActivity.IsZero() && now.Sub(state.LastActivity) < idleWindow {
 		return []keepawake.Task{{ID: awakeTaskID("egress-gate", state.RunID), State: "running"}}
 	}
 	return nil

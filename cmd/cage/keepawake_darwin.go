@@ -4,15 +4,38 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/keepawake"
 )
 
-// startCLIKeepAwake prevents macOS user-idle system sleep (while still allowing
-// display sleep) during an active headless CLI invocation, automatically
-// releasing on low battery (<20%) or when the returned release func is called.
-func startCLIKeepAwake(parent context.Context) func() {
+func cliKeepAwakeEnabled(profile string) bool {
+	if profile == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(profile, "agent-awake.json"))
+	if err != nil {
+		return false
+	}
+	var prefs struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(data, &prefs); err != nil {
+		return false
+	}
+	return prefs.Enabled
+}
+
+// startCLIKeepAwake honors the user's opt-in agent-awake.json preference
+// (default OFF) and prevents macOS user-idle system sleep during an active CLI
+// invocation, automatically releasing on low battery (<20%) or exit.
+func startCLIKeepAwake(parent context.Context, profile string) func() {
+	if !cliKeepAwakeEnabled(profile) {
+		return func() {}
+	}
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {

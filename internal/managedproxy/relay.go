@@ -109,6 +109,14 @@ func (s Store) ResolveRoute() ([]ResolvedHop, error) {
 	return s.resolveRoute(s.BlockedNodes(), 1)
 }
 
+func (s Store) ResolveRouteForProfile(profile string) ([]ResolvedHop, error) {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return nil, err
+	}
+	return s.resolveRoute(s.blockedNodesWithLoopbackPort(allowedPort), 1)
+}
+
 func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]ResolvedHop, error) {
 	if len(s.RouteHops) == 0 {
 		ids, err := s.routeLegacy(blocked)
@@ -265,6 +273,18 @@ func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]Res
 // Single-hop and fixed-only routes collapse into Store.Selected / Store.Chain
 // so existing stores and #345 single-exit dialer preservation remain unchanged.
 func (s *Store) SetRouteHops(hops []RouteHop) error {
+	return s.setRouteHopsWithLoopbackPort(hops, 0)
+}
+
+func (s *Store) SetRouteHopsForProfile(profile string, hops []RouteHop) error {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return err
+	}
+	return s.setRouteHopsWithLoopbackPort(hops, allowedPort)
+}
+
+func (s *Store) setRouteHopsWithLoopbackPort(hops []RouteHop, allowedLoopbackPort int) error {
 	if len(hops) == 0 {
 		return errors.New("请至少选择一个最终出口")
 	}
@@ -297,13 +317,13 @@ func (s *Store) SetRouteHops(hops []RouteHop) error {
 		} else {
 			s.Chain = ids
 		}
-		_, err := s.Route()
+		_, err := s.route(s.blockedNodesWithLoopbackPort(allowedLoopbackPort))
 		return err
 	}
 	s.Selected = last.NodeID
 	s.Chain = nil
 	s.RouteHops = cloneRouteHops(hops)
-	_, err := s.resolveRoute(s.BlockedNodes(), 2)
+	_, err := s.resolveRoute(s.blockedNodesWithLoopbackPort(allowedLoopbackPort), 2)
 	return err
 }
 
@@ -432,7 +452,7 @@ func resolvedRouteHasIPv6Server(hops []ResolvedHop, nodes map[string]map[string]
 	return routeHasIPv6Server(ids, nodes)
 }
 
-func (s *Store) refreshRouteHopsForSource(sourceIndex int, updated Source) ([]RouteHop, int, error) {
+func (s *Store) refreshRouteHopsForSource(sourceIndex int, updated Source, allowedLoopbackPort int) ([]RouteHop, int, error) {
 	oldSource := s.Sources[sourceIndex]
 	available := make(map[string]bool, len(updated.Nodes))
 	for _, n := range updated.Nodes {
@@ -482,7 +502,7 @@ func (s *Store) refreshRouteHopsForSource(sourceIndex int, updated Source) ([]Ro
 	trial.Sources = append([]Source(nil), s.Sources...)
 	trial.Sources[sourceIndex] = updated
 	trial.RouteHops = nextHops
-	if _, err := trial.resolveRoute(trial.BlockedNodes(), 1); err != nil {
+	if _, err := trial.resolveRoute(trial.blockedNodesWithLoopbackPort(allowedLoopbackPort), 1); err != nil {
 		if errors.Is(err, ErrLocalProxyNode) {
 			return nil, 0, err
 		}

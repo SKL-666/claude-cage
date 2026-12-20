@@ -100,6 +100,48 @@ class GuestAgentKitSyncTests(unittest.TestCase):
             self.assertFalse(local_file.is_symlink())
             self.assertEqual(local_file.read_text(encoding="utf-8"), "# Local Override\n")
 
+    def test_preserves_existing_user_symlink_and_prunes_unmounted_managed_links(self):
+        mod = load_sync_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent_kit = root / "ro-agent-kit"
+            skills = root / "ro-skills"
+            home = root / "guest-home"
+            user_target = root / "user-custom.md"
+            user_target.write_text("# User\n", encoding="utf-8")
+            user_skill = root / "user-skill"
+            user_skill.mkdir()
+            agent_kit.mkdir()
+            skills.mkdir()
+            (home / ".claude" / "skills").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            (agent_kit / "AGENTS.md").write_text("# Host\n", encoding="utf-8")
+
+            # Existing user symlink must NOT be overwritten when force=False.
+            user_link = home / ".claude" / "CLAUDE.md"
+            user_link.symlink_to(user_target)
+            user_skill_link = home / ".claude" / "skills" / "my-skill"
+            user_skill_link.symlink_to(user_skill)
+
+            # Managed symlink in codex should be created, then pruned when unmounted.
+            summary = mod.sync_agent_kit(agent_kit, skills, home, force=False)
+            self.assertEqual(os.readlink(user_link), str(user_target))
+            self.assertTrue(summary["conflicts"])
+            self.assertEqual((home / ".codex" / "AGENTS.md").resolve(), (agent_kit / "AGENTS.md").resolve())
+
+            # Simulate unmounted skills & agent-kit dirs (toggle off).
+            dangling_skill = home / ".claude" / "skills" / "old-managed"
+            dangling_skill.symlink_to(skills / "old-managed")
+            (agent_kit / "AGENTS.md").unlink()
+            skills.rmdir()
+            summary_off = mod.sync_agent_kit(agent_kit, skills, home, force=False)
+            self.assertGreaterEqual(summary_off["stale_removed"], 2)
+            self.assertFalse(os.path.lexists(home / ".codex" / "AGENTS.md"))
+            self.assertFalse(os.path.lexists(dangling_skill))
+            # User symlinks remain untouched.
+            self.assertEqual(os.readlink(user_link), str(user_target))
+            self.assertEqual(os.readlink(user_skill_link), str(user_skill))
+
 
 if __name__ == "__main__":
     unittest.main()

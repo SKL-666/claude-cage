@@ -5,6 +5,8 @@ Filters out host-only skills (cua-driver, macOS /Users/<name>/ paths,
 /Library/Application Support/, osascript) and symlink escapes outside the
 read-only mount. Never modifies mounted host directories.
 """
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path
@@ -18,10 +20,23 @@ HOST_ONLY_SKILL_NAMES = {"cua-driver"}
 HOST_PATH_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9_])/Users/[^/\s'\"`)]+/"),
     re.compile(r"/Library/Application Support/"),
+    re.compile(r"~/Library/"),
+    re.compile(r"/Applications/"),
     re.compile(r"\bosascript\b"),
     re.compile(r"\bcua-driver\b", re.IGNORECASE),
+    re.compile(r"\bpbcopy\b"),
+    re.compile(r"\bsecurity\b"),
 )
-TEXT_EXTENSIONS = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sh", ".py", ".js", ".mjs", ".cjs"}
+TEXT_EXTENSIONS = {
+    ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh",
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".applescript",
+}
+SECRET_FILE_NAMES = {
+    "cc-switch.db", "auth.json", "credentials.json", ".credentials.json",
+    "id_rsa", "id_ed25519", ".env",
+}
+MANAGED_AGENT_KIT_PREFIX = str(DEFAULT_AGENT_KIT_DIR) + os.sep
+MANAGED_SKILLS_PREFIX = str(DEFAULT_SKILLS_DIR) + os.sep
 MAX_SCAN_BYTES = 256 * 1024
 
 
@@ -42,8 +57,7 @@ def skill_is_host_only(skill_dir: Path, skills_root: Path) -> tuple[bool, str]:
     resolved_root = skills_root.resolve(strict=True)
     for current_root, dirs, files in os.walk(skill_dir, followlinks=False):
         cur = Path(current_root)
-        # Skip hidden VCS or dependency subdirs
-        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__")]
+        # Check symlinks BEFORE pruning hidden/dependency dirs so no escape slips through.
         for entry in list(dirs) + list(files):
             p = cur / entry
             if p.is_symlink():
@@ -51,12 +65,17 @@ def skill_is_host_only(skill_dir: Path, skills_root: Path) -> tuple[bool, str]:
                     p.resolve(strict=True).relative_to(resolved_root)
                 except (OSError, ValueError):
                     return True, f"internal symlink escapes skills root: {p.name}"
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__")]
         for fname in files:
+            if fname.lower() in SECRET_FILE_NAMES:
+                return True, f"secret-like file rejected: {fname}"
             fp = cur / fname
-            if fp.suffix.lower() not in TEXT_EXTENSIONS and fname != "SKILL.md":
+            if fp.suffix and fp.suffix.lower() not in TEXT_EXTENSIONS:
                 continue
             try:
                 raw = fp.read_bytes()[:MAX_SCAN_BYTES]
+                if b"\x00" in raw:
+                    continue
                 text = raw.decode("utf-8", errors="ignore")
             except OSError:
                 continue
@@ -66,39 +85,57 @@ def skill_is_host_only(skill_dir: Path, skills_root: Path) -> tuple[bool, str]:
     return False, ""
 
 
-def ensure_symlink(link_path: Path, target: Path, force: bool = False) -> bool:
+def _is_managed_target(raw_target: str, prefixes: tuple[str, ...]) -> bool:
+    return any(raw_target.startswith(p) for p in prefixes if p)
+
+
+def ensure_symlink(
+    link_path: Path,
+    target: Path,
+    force: bool = False,
+    managed_prefixes: tuple[str, ...] = (),
+    conflicts: list[str] | None = None,
+) -> bool:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if link_path.is_symlink():
         try:
-            if os.readlink(link_path) == str(target):
+            raw_target = os.readlink(link_path)
+            if raw_target == str(target):
                 return False
         except OSError:
-            pass
+            raw_target = ""
+        # Preserve pre-existing user symlinks unless --force or already managed by us.
+        if not force and not _is_managed_target(raw_target, managed_prefixes):
+            if conflicts is not None:
+                conflicts.append(f"{link_path} -> {raw_target}")
+            return False
         link_path.unlink()
     elif link_path.exists():
         if not force:
+            if conflicts is not None:
+                conflicts.append(f"{link_path} (existing file)")
             return False
         if link_path.is_dir():
+            if conflicts is not None:
+                conflicts.append(f"{link_path} (existing directory)")
             return False
         link_path.unlink()
     link_path.symlink_to(target)
     return True
 
 
-def prune_stale_skill_links(dest_skills_dir: Path, skills_root: Path, active_names: set[str]) -> int:
+def prune_stale_links(dest_paths: list[Path], prefixes: tuple[str, ...], active_names: set[str] | None = None) -> int:
     removed = 0
-    if not dest_skills_dir.is_dir():
-        return 0
-    prefix = str(skills_root)
-    resolved_prefix = str(skills_root.resolve()) if skills_root.exists() else prefix
-    for entry in dest_skills_dir.iterdir():
+    for entry in dest_paths:
         if not entry.is_symlink():
+            continue
+        if active_names is not None and entry.name in active_names:
             continue
         try:
             raw_target = os.readlink(entry)
         except OSError:
             continue
-        if (raw_target.startswith(prefix + os.sep) or raw_target.startswith(resolved_prefix + os.sep)) and entry.name not in active_names:
+        if _is_managed_target(raw_target, prefixes):
             try:
                 entry.unlink()
                 removed += 1
@@ -107,20 +144,55 @@ def prune_stale_skill_links(dest_skills_dir: Path, skills_root: Path, active_nam
     return removed
 
 
+def prune_stale_skill_links(dest_skills_dir: Path, skills_root: Path, active_names: set[str]) -> int:
+    if not dest_skills_dir.is_dir():
+        return 0
+    prefixes = (
+        str(skills_root) + os.sep,
+        (str(skills_root.resolve()) + os.sep) if skills_root.exists() else "",
+        MANAGED_SKILLS_PREFIX,
+    )
+    return prune_stale_links(list(dest_skills_dir.iterdir()), prefixes, active_names)
+
+
 def sync_agent_kit(agent_kit_dir: Path, skills_dir: Path, home: Path, force: bool = False) -> dict:
-    summary = {"agents_md_linked": [], "skills_linked": [], "skills_skipped": {}, "stale_removed": 0}
+    summary = {
+        "agents_md_linked": [],
+        "skills_linked": [],
+        "skills_skipped": {},
+        "conflicts": [],
+        "stale_removed": 0,
+    }
+    agent_kit_prefixes = (
+        str(agent_kit_dir) + os.sep,
+        (str(agent_kit_dir.resolve()) + os.sep) if agent_kit_dir.exists() else "",
+        MANAGED_AGENT_KIT_PREFIX,
+    )
+    skills_prefixes = (
+        str(skills_dir) + os.sep,
+        (str(skills_dir.resolve()) + os.sep) if skills_dir.exists() else "",
+        MANAGED_SKILLS_PREFIX,
+    )
+    agent_targets = [
+        home / ".claude" / "CLAUDE.md",
+        home / ".codex" / "AGENTS.md",
+        home / ".gemini" / "AGENTS.md",
+    ]
+    if (home / ".gemini" / "config").is_dir():
+        agent_targets.append(home / ".gemini" / "config" / "AGENTS.md")
+    else:
+        cfg_agents = home / ".gemini" / "config" / "AGENTS.md"
+        if cfg_agents.is_symlink():
+            agent_targets.append(cfg_agents)
+
     agents_src = agent_kit_dir / "AGENTS.md"
     if agents_src.is_file() and is_within(agents_src, agent_kit_dir):
-        targets = [
-            home / ".claude" / "CLAUDE.md",
-            home / ".codex" / "AGENTS.md",
-            home / ".gemini" / "AGENTS.md",
-        ]
-        if (home / ".gemini" / "config").is_dir():
-            targets.append(home / ".gemini" / "config" / "AGENTS.md")
-        for dst in targets:
-            if ensure_symlink(dst, agents_src, force=force):
+        for dst in agent_targets:
+            if ensure_symlink(dst, agents_src, force=force, managed_prefixes=agent_kit_prefixes, conflicts=summary["conflicts"]):
                 summary["agents_md_linked"].append(str(dst))
+    else:
+        # Remove dangling managed AGENTS.md/CLAUDE.md symlinks when unmounted / toggled off.
+        summary["stale_removed"] += prune_stale_links(agent_targets, agent_kit_prefixes, active_names=None)
 
     dest_skill_roots = [
         home / ".claude" / "skills",
@@ -140,10 +212,18 @@ def sync_agent_kit(agent_kit_dir: Path, skills_dir: Path, home: Path, force: boo
                 continue
             active_names.add(entry.name)
             for dst_root in dest_skill_roots:
-                ensure_symlink(dst_root / entry.name, entry, force=force)
+                ensure_symlink(
+                    dst_root / entry.name,
+                    entry,
+                    force=force,
+                    managed_prefixes=skills_prefixes,
+                    conflicts=summary["conflicts"],
+                )
             summary["skills_linked"].append(entry.name)
-        for dst_root in dest_skill_roots:
-            summary["stale_removed"] += prune_stale_skill_links(dst_root, skills_dir, active_names)
+    # Always prune dangling managed skill symlinks, even when skills_dir is unmounted.
+    for dst_root in dest_skill_roots:
+        if dst_root.is_dir():
+            summary["stale_removed"] += prune_stale_links(list(dst_root.iterdir()), skills_prefixes, active_names)
     return summary
 
 

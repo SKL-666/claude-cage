@@ -203,6 +203,12 @@ func requireEgressInterfaceWithOptions(ctx context.Context, name string, trusted
 
 // ListHostNICs offers only the same hardware that a manual binding accepts.
 func ListHostNICs(ctx context.Context) ([]HostNIC, error) {
+	return ListHostNICsWithOptions(ctx, nil)
+}
+
+// ListHostNICsWithOptions includes physical host NICs plus any explicitly
+// allowlisted non-fake-IP macOS utun interfaces.
+func ListHostNICsWithOptions(ctx context.Context, trustedUtun []string) ([]HostNIC, error) {
 	ifaces, err := listNetInterfaces()
 	if err != nil {
 		return nil, errHostNICUnreadable
@@ -213,7 +219,8 @@ func ListHostNICs(ctx context.Context) ([]HostNIC, error) {
 	}
 	out := []HostNIC{}
 	for _, iface := range ifaces {
-		if !physical[iface.Name] || iface.Flags&net.FlagLoopback != 0 {
+		allowedTrusted := isTrustedNonFakeIPUtun(iface, trustedUtun)
+		if (!physical[iface.Name] && !allowedTrusted) || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		if name, err := NormalizeEgressInterface(iface.Name); err != nil || name == "" {

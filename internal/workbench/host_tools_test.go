@@ -207,9 +207,14 @@ func TestHostToolsViewListsPluginFolders(t *testing.T) {
 	if clock := byName["clock"]; clock.Loaded || !clock.Supported || clock.Problem != "" || clock.Version != "1.0.0" || clock.Permissions == nil {
 		t.Fatalf("clock %+v", clock)
 	}
-	if !byName["clock"].Enabled || !byName["commands"].Enabled {
-		t.Fatalf("plugins start turned on: %+v", view.Plugins)
+	if !byName["clock"].Enabled || byName["commands"].Enabled || byName["commands"].Supported {
+		t.Fatalf("route A must keep built-in commands blocked while user plugins start on: %+v", view.Plugins)
 	}
+	if !view.HostCommandsBlocked {
+		t.Fatalf("host_commands_blocked must be true in Route A: %+v", view)
+	}
+	// Legacy upstream behavior opt-in check.
+	s.allowHostCommands = true
 	if err := s.setHostPluginOn("clock", false); err != nil {
 		t.Fatal(err)
 	}

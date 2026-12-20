@@ -200,6 +200,91 @@ sudo tee /usr/local/libexec/web-workbench-start >/dev/null <<'SCRIPT'
 set -eu
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY FTP_PROXY NO_PROXY http_proxy https_proxy all_proxy ftp_proxy no_proxy
 unset DISABLE_AUTH SKIP_AUTH NO_AUTH CLAUDE_CODE_UI_DISABLE_AUTH
+GUEST_USER="cage"
+GUEST_HOME="/home/cage"
+SCOPE_DIR="/run/web-workbench"
+if [ "$(id -u)" -eq 0 ] && [ "${WEB_WORKBENCH_ISOLATED:-0}" != "1" ]; then
+  exec unshare -m /usr/bin/python3 -I - "$SCOPE_DIR" "$GUEST_USER" "$GUEST_HOME" <<'PYISOLATE'
+import json, os, pwd, subprocess, sys
+from pathlib import Path
+
+scope_dir = Path(sys.argv[1])
+guest_user = sys.argv[2]
+guest_home = sys.argv[3]
+pw = pwd.getpwnam(guest_user)
+
+def run(cmd):
+    subprocess.run(cmd, check=True)
+
+def run_best_effort(cmd):
+    subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+run(["mount", "--make-rprivate", "/"])
+
+ancestors_file = scope_dir / "ancestors.json"
+if ancestors_file.is_file():
+    ancestors = json.loads(ancestors_file.read_text(encoding="utf-8"))
+    for vidx, view in enumerate(ancestors):
+        mp = view.get("mount", "")
+        allows = [a for a in view.get("allow", []) if a]
+        if not mp or not os.path.isdir(mp):
+            continue
+        stage = f"/tmp/.cage-web-iso-{os.getpid()}-{vidx}"
+        os.makedirs(stage, mode=0o700, exist_ok=True)
+        slots = []
+        for idx, agp in enumerate(allows):
+            if os.path.isdir(agp):
+                slot = f"{stage}/{idx}"
+                os.makedirs(slot, exist_ok=True)
+                run(["mount", "--bind", agp, slot])
+                slots.append((agp, slot))
+        run_best_effort(["umount", "-l", mp])
+        run(["mount", "-t", "tmpfs", "-o", "rw,size=64k,mode=0555", "tmpfs", mp])
+        for agp, slot in slots:
+            os.makedirs(agp, exist_ok=True)
+            run(["mount", "--bind", slot, agp])
+            run_best_effort(["umount", "-l", slot])
+        run(["mount", "-o", "remount,ro", mp])
+        run_best_effort(["rm", "-rf", stage])
+
+mask_file = scope_dir / "mask-paths"
+if mask_file.is_file():
+    for line in mask_file.read_text(encoding="utf-8").splitlines():
+        mp = line.strip()
+        if not mp or not os.path.isdir(mp):
+            continue
+        run_best_effort(["umount", "-l", mp])
+        run(["mount", "-t", "tmpfs", "-o", "ro,size=4k,mode=0000", "tmpfs", mp])
+
+project_file = scope_dir / "project"
+if project_file.is_file():
+    proj = project_file.read_text(encoding="utf-8").strip()
+    if proj and os.path.isdir(proj):
+        os.chdir(proj)
+    else:
+        os.chdir(guest_home)
+else:
+    os.chdir(guest_home)
+
+env = dict(os.environ)
+env["HOME"] = guest_home
+env["USER"] = guest_user
+env["LOGNAME"] = guest_user
+env["WEB_WORKBENCH_ISOLATED"] = "1"
+os.execve(
+    "/usr/bin/setpriv",
+    [
+        "/usr/bin/setpriv",
+        f"--reuid={pw.pw_uid}",
+        f"--regid={pw.pw_gid}",
+        "--init-groups",
+        "--no-new-privs",
+        "/usr/local/libexec/web-workbench-start",
+    ],
+    env,
+)
+PYISOLATE
+fi
 export HOST=127.0.0.1
 export PORT=3001
 export SERVER_PORT=3001
@@ -234,8 +319,10 @@ sudo tee /etc/systemd/system/web-workbench.service >/dev/null <<'UNIT'
 [Unit]
 Description=Local headless web workbench
 [Service]
-User=cage
 WorkingDirectory=/home/cage
+RuntimeDirectory=web-workbench
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 Environment=HOME=/home/cage
 Environment=HOST=127.0.0.1
 Environment=PORT=3001
@@ -243,7 +330,6 @@ Environment=SERVER_PORT=3001
 Environment=DATABASE_PATH=/home/cage/.local/share/web-workbench/auth.db
 EnvironmentFile=/etc/workbench/environment
 ExecStart=/usr/local/libexec/service-log /usr/local/libexec/web-workbench-start
-NoNewPrivileges=true
 LogNamespace=services
 Restart=on-failure
 RestartSec=3

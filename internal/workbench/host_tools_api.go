@@ -167,7 +167,9 @@ type hostToolsView struct {
 	Catalog []hostCatalogView `json:"catalog"`
 	// DismissedDefaults lists bundled default plugins the user uninstalled and
 	// can restore with one click.
-	DismissedDefaults []hostDefaultPluginView `json:"dismissed_defaults,omitempty"`
+	DismissedDefaults    []hostDefaultPluginView `json:"dismissed_defaults,omitempty"`
+	HostCommandsBlocked  bool                    `json:"host_commands_blocked,omitempty"`
+	HostCommandsConflict string                  `json:"host_commands_conflict,omitempty"`
 }
 
 type hostCatalogView struct {
@@ -192,14 +194,16 @@ func (s *Server) hostToolsView() hostToolsView {
 	}
 	s.mu.Unlock()
 	view := hostToolsView{
-		Available:    !s.clientOnly,
-		Enabled:      enabled,
-		Running:      tools != nil && tools.serving,
-		Headless:     s.hostIsHeadless(),
-		Platform:     runtime.GOOS,
-		Directory:    s.hostPluginDir(),
-		Folders:      s.hostToolDirs(),
-		ClientBridge: s.clientBridge.views(),
+		Available:            !s.clientOnly,
+		Enabled:              enabled,
+		Running:              tools != nil && tools.serving,
+		Headless:             s.hostIsHeadless(),
+		Platform:             runtime.GOOS,
+		Directory:            s.hostPluginDir(),
+		Folders:              s.hostToolDirs(),
+		ClientBridge:         s.clientBridge.views(),
+		HostCommandsBlocked:  !s.allowHostCommands,
+		HostCommandsConflict: s.hostCommandsConflict,
 	}
 	if view.Folders == nil {
 		view.Folders = []string{}
@@ -220,15 +224,23 @@ func (s *Server) hostToolsView() hostToolsView {
 		}
 	}
 	grants := s.hostGrantStore()
+	commandsProblem := ""
+	if !s.allowHostCommands {
+		commandsProblem = "路线 A 已禁止向客机开放宿主机 Shell/命令执行权"
+		if s.hostCommandsConflict != "" {
+			commandsProblem = s.hostCommandsConflict
+		}
+	}
 	view.Plugins = []hostPluginView{{
 		Name:           desktopclient.HostCommandsPlugin,
 		BuiltIn:        true,
 		Kind:           hostbridge.KindHost,
-		Supported:      true,
-		Enabled:        !slices.Contains(off, desktopclient.HostCommandsPlugin),
+		Supported:      s.allowHostCommands,
+		Enabled:        s.allowHostCommands && !slices.Contains(off, desktopclient.HostCommandsPlugin),
 		Always:         grants.Allowed(desktopclient.HostGrantPlugin+desktopclient.HostCommandsPlugin, desktopclient.HostCommandsPermissions),
 		AlwaysProjects: grants.Projects(),
-		Loaded:         tools != nil && tools.serving && !slices.Contains(off, desktopclient.HostCommandsPlugin),
+		Loaded:         s.allowHostCommands && tools != nil && tools.serving && !slices.Contains(off, desktopclient.HostCommandsPlugin),
+		Problem:        commandsProblem,
 		Permissions:    desktopclient.HostCommandsPermissions,
 		Tools:          hostbridge.CommandToolInfos(true, true),
 		Prompts:        (hostbridge.Command{AllowAnyDir: true}).PromptList(),
@@ -476,6 +488,12 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	commandsSwitch := body.Plugin == desktopclient.HostCommandsPlugin && body.On != nil
+	if !s.allowHostCommands {
+		if (commandsSwitch && *body.On) || (body.Plugin == desktopclient.HostCommandsPlugin && body.Always != nil && *body.Always) {
+			http.Error(w, "路线 A 严禁向客机开放宿主机 Shell/命令执行权", http.StatusForbidden)
+			return
+		}
+	}
 	if body.Plugin == desktopclient.HostCommandsPlugin && body.Always != nil && *body.Always &&
 		(commandsSwitch && !*body.On || body.Enabled != nil && !*body.Enabled) {
 		http.Error(w, "无法在停用主机模式的同时授予权限", http.StatusBadRequest)
@@ -484,7 +502,7 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 	next := previous
 	if body.Enabled != nil {
 		next.HostTools = *body.Enabled
-		if !next.HostTools {
+		if !next.HostTools || !s.allowHostCommands {
 			next.HostPluginsOff = pluginOffList(next, desktopclient.HostCommandsPlugin, false)
 		}
 	}

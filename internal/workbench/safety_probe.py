@@ -185,7 +185,7 @@ PROXY_ENV_KEYS = (
 )
 
 
-def browser_service_active():
+def browser_service_state():
     try:
         completed = subprocess.run(
             ["systemctl", "is-active", "browser-session.service"],
@@ -193,20 +193,99 @@ def browser_service_active():
         )
         state = completed.stdout.strip()
         if completed.returncode == 0 or state in ("active", "activating", "reloading", "deactivating"):
-            return True
+            return "active"
         if state == "inactive":
-            return False
+            return "inactive"
     except (OSError, subprocess.SubprocessError):
         pass
-    return None
+    return "unknown"
+
+
+def active_account_browser_units():
+    units = []
+    try:
+        completed = subprocess.run(
+            [
+                "systemctl", "list-units", "--type=service",
+                "--state=active,activating,reloading",
+                "--no-legend", "--plain",
+                "desktop-*.service", "desktop-session.service",
+            ],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if completed.returncode == 0:
+            for line in completed.stdout.splitlines():
+                parts = line.split()
+                if parts and parts[0].endswith(".service"):
+                    units.append(parts[0])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sorted(set(units))
+
+
+BROWSER_COMM_NAMES = {
+    "firefox", "firefox-esr", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+}
+
+
+def scan_running_browsers():
+    account_browsers = []
+    standalone = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return standalone, account_browsers
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+        except OSError:
+            continue
+        if comm not in BROWSER_COMM_NAMES:
+            continue
+        try:
+            cgroup = (entry / "cgroup").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            cgroup = ""
+        if "browser-session.service" in cgroup:
+            continue
+        leaked_env = []
+        try:
+            raw_env = (entry / "environ").read_bytes()
+            for item in raw_env.split(b"\x00"):
+                if b"=" not in item:
+                    continue
+                k, v = item.split(b"=", 1)
+                ks = k.decode("utf-8", errors="ignore")
+                if ks in PROXY_ENV_KEYS and v:
+                    leaked_env.append(ks)
+        except OSError:
+            pass
+        rec = {"pid": int(entry.name), "comm": comm, "proxy_env_present": sorted(set(leaked_env))}
+        if "desktop-" in cgroup and ".service" in cgroup:
+            account_browsers.append(rec)
+        else:
+            standalone.append(rec)
+    return standalone, account_browsers
 
 
 if args["stage"] in ("boundary", "environment"):
     result.update(tz=os.environ.get("TZ", ""), lang=os.environ.get("LANG", ""), lc_all=os.environ.get("LC_ALL", ""))
     result["proxy_env_present"] = [key for key in PROXY_ENV_KEYS if os.environ.get(key)]
-    active = browser_service_active()
-    if active is not None:
-        result["browser_service_active"] = active
+    state = browser_service_state()
+    result["browser_service_state"] = state
+    if state == "active":
+        result["browser_service_active"] = True
+    elif state == "inactive":
+        result["browser_service_active"] = False
+    units = active_account_browser_units()
+    if units is not None:
+        result["account_browser_units"] = units
+    standalone, account_procs = scan_running_browsers()
+    if standalone:
+        result["standalone_browsers"] = standalone
+    if account_procs:
+        result["account_browser_processes"] = account_procs
     try:
         result["system_timezone"] = Path("/etc/timezone").read_text().strip()
     except OSError:

@@ -351,9 +351,9 @@ $(awk '/^configure_mcp\(\) \{/,/^\}/' "$SETUP_SH")"
     "code-server --install-extension anthropic.claude-code --install-extension sst-dev.opencode --install-extension openai.chatgpt --install-extension mistralai.mistral-vibe-code"
   # The permission keys are machine-scoped: code-server reads them from the
   # machine settings only.
-  check "claude: bypass mode allowed and picked, in the machine settings" \
+  check "claude: default mode is acceptEdits with bypass disabled, in the machine settings" \
     "$(jq -r '[."claudeCode.allowDangerouslySkipPermissions", ."claudeCode.initialPermissionMode"] | map(tostring) | join(" ")' \
-       "$CSA/.local/share/code-server/Machine/settings.json")" "true bypassPermissions"
+       "$CSA/.local/share/code-server/Machine/settings.json")" "false acceptEdits"
   check "claude: and not in the user settings, where they do nothing" \
     "$(jq -r 'keys | map(select(startswith("claudeCode.") and . != "claudeCode.hideOnboarding")) | length' \
        "$CSA/.local/share/code-server/User/settings.json")" "0"

@@ -209,7 +209,21 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     @objc private func systemDidWake(_ notification: Notification) {
         CageDiagnostics.record("System woke from sleep; triggering fast network recovery")
         DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript("fetch('/api/system/wake',{method:'POST',credentials:'same-origin'}).catch(()=>{})", completionHandler: nil)
+            let script = """
+            (async () => {
+              if (typeof window.__cageNotifySystemWake === 'function') {
+                return await window.__cageNotifySystemWake();
+              }
+              return { ok: false, reason: 'bridge_unavailable' };
+            })()
+            """
+            self?.webView?.evaluateJavaScript(script) { result, error in
+                if let error = error {
+                    CageDiagnostics.record("System wake notification JS error: \(error.localizedDescription)")
+                } else if let dict = result as? [String: Any], (dict["ok"] as? Bool) != true {
+                    CageDiagnostics.record("System wake notification rejected: \(dict)")
+                }
+            }
         }
     }
     private func makeMenus() {

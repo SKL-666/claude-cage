@@ -4,6 +4,6 @@ package main
 
 import "context"
 
-func startCLIKeepAwake(context.Context) func() {
+func startCLIKeepAwake(context.Context, string) func() {
 	return func() {}
 }

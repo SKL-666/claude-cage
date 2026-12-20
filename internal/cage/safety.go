@@ -38,20 +38,52 @@ type SafetyCheck struct {
 	CheckedAt time.Time  `json:"checked_at"`
 }
 
+type ExitPolicyAcceptance struct {
+	Mode                  string            `json:"mode"`
+	Scope                 string            `json:"scope"`
+	BoundIP               string            `json:"bound_ip,omitempty"`
+	StaticIPConfigured    bool              `json:"static_ip_configured"`
+	SamplesConsistent     bool              `json:"samples_consistent"`
+	ObservedIPs           map[string]string `json:"observed_ips,omitempty"`
+	AccountRoutesSeparate bool              `json:"account_routes_separate"`
+	RouteAFixedIPVerified bool              `json:"route_a_fixed_ip_verified"`
+}
+
 type SafetyReport struct {
-	Policy        string        `json:"policy"`
-	ID            string        `json:"id"`
-	RunID         string        `json:"run_id"`
-	CheckID       string        `json:"check_id"`
-	Configuration string        `json:"configuration"`
-	CreatedAt     time.Time     `json:"created_at"`
-	Checks        []SafetyCheck `json:"checks"`
+	Policy            string                `json:"policy"`
+	ID                string                `json:"id"`
+	RunID             string                `json:"run_id"`
+	CheckID           string                `json:"check_id"`
+	Configuration     string                `json:"configuration"`
+	CreatedAt         time.Time             `json:"created_at"`
+	FastRenewal       bool                  `json:"fast_renewal,omitempty"`
+	BaselineCreatedAt time.Time             `json:"baseline_created_at,omitempty"`
+	ExitAcceptance    *ExitPolicyAcceptance `json:"exit_acceptance,omitempty"`
+	Checks            []SafetyCheck         `json:"checks"`
 }
 
 var requiredSafetyChecks = [...]string{
 	"egress_policy", "proxy_transport", "dns_transport", "guest_settings",
 	"browser_settings", "filesystem_boundary", "management_boundary",
 	"fail_closed", "udp_policy", "ipv6_policy", "exit_consistency",
+}
+
+var fastWakeRefreshedChecks = map[string]bool{
+	"guest_settings":   true,
+	"browser_settings": true,
+	"proxy_transport":  true,
+	"dns_transport":    true,
+	"exit_consistency": true,
+}
+
+// EffectiveExpiry returns the original full-check report expiry deadline so
+// chained fast-wake renewals can never extend a baseline past 24 hours.
+func (r SafetyReport) EffectiveExpiry() time.Time {
+	base := r.CreatedAt
+	if r.FastRenewal && !r.BaselineCreatedAt.IsZero() {
+		base = r.BaselineCreatedAt
+	}
+	return base.Add(SafetyReportLifetime)
 }
 
 // Authorizes rejects missing, duplicate, unknown, stale or mismatched evidence.
@@ -61,7 +93,14 @@ func (r SafetyReport) Authorizes(runID, configuration string, now time.Time) err
 		r.RunID != runID || r.Configuration != configuration {
 		return errors.New("检测报告不属于当前环境配置，请重新检测")
 	}
-	if r.CreatedAt.IsZero() || r.CreatedAt.After(now.Add(time.Minute)) || !now.Before(r.CreatedAt.Add(SafetyReportLifetime)) {
+	if r.CreatedAt.IsZero() || r.CreatedAt.After(now.Add(time.Minute)) {
+		return ErrReportExpired
+	}
+	if r.FastRenewal {
+		if r.BaselineCreatedAt.IsZero() || r.BaselineCreatedAt.After(r.CreatedAt) || !now.Before(r.BaselineCreatedAt.Add(SafetyReportLifetime)) {
+			return ErrReportExpired
+		}
+	} else if !now.Before(r.CreatedAt.Add(SafetyReportLifetime)) {
 		return ErrReportExpired
 	}
 	seen := make(map[string]SafetyCheck, len(r.Checks))
@@ -92,8 +131,12 @@ func (r SafetyReport) Authorizes(runID, configuration string, now time.Time) err
 	}
 	for _, id := range requiredSafetyChecks {
 		check, found := seen[id]
+		minTime := r.CreatedAt
+		if r.FastRenewal && !fastWakeRefreshedChecks[id] {
+			minTime = r.BaselineCreatedAt
+		}
 		if !found || !check.Critical || check.State != CheckPassed || check.Evidence == "" ||
-			check.CheckedAt.Before(r.CreatedAt) || check.CheckedAt.After(now.Add(time.Minute)) {
+			check.CheckedAt.Before(minTime) || check.CheckedAt.After(now.Add(time.Minute)) {
 			return fmt.Errorf("联网检查缺少有效证据：%s的记录缺失、过期或不完整。请重新检测；仍失败时在设置中导出诊断包。外网保持关闭。", safetyCheckTitle(SafetyCheck{ID: id}))
 		}
 	}

@@ -102,6 +102,7 @@ func darwinPhysicalInterface(ctx context.Context) (string, error) {
 	if cached.iface != "" && cached.generation == gen && cached.hookKey == hooks && now.Before(cached.expiresAt) && InterfaceAvailable(cached.iface) {
 		return cached.iface, nil
 	}
+	genBefore := currentRouteGeneration()
 	name, err := darwinPhysicalInterfaceOnce(ctx)
 	if err != nil && IsTransientInterfaceProbeError(err) && ctx.Err() == nil {
 		// One fast debounce retry avoids tearing down active connections on a
@@ -113,16 +114,39 @@ func darwinPhysicalInterface(ctx context.Context) (string, error) {
 			return "", err
 		case <-timer.C:
 		}
+		genBefore = currentRouteGeneration()
 		name, err = darwinPhysicalInterfaceOnce(ctx)
 	}
 	if err != nil {
 		return "", err
 	}
+	// If a route change fired mid-probe, do NOT tag the stale pre-change NIC
+	// with the new generation; retry once with the fresh generation.
+	if genAfter := currentRouteGeneration(); genAfter != genBefore {
+		if ctx.Err() == nil {
+			retryGen := currentRouteGeneration()
+			if retryName, retryErr := darwinPhysicalInterfaceOnce(ctx); retryErr == nil {
+				name = retryName
+				genBefore = retryGen
+				if currentRouteGeneration() == retryGen {
+					darwinPhysicalCacheMu.Lock()
+					darwinPhysicalCache = darwinPhysicalCacheEntry{
+						iface:      name,
+						expiresAt:  time.Now().Add(darwinPhysicalCacheTTL),
+						generation: retryGen,
+						hookKey:    hooks,
+					}
+					darwinPhysicalCacheMu.Unlock()
+				}
+			}
+		}
+		return name, nil
+	}
 	darwinPhysicalCacheMu.Lock()
 	darwinPhysicalCache = darwinPhysicalCacheEntry{
 		iface:      name,
 		expiresAt:  time.Now().Add(darwinPhysicalCacheTTL),
-		generation: currentRouteGeneration(),
+		generation: genBefore,
 		hookKey:    hooks,
 	}
 	darwinPhysicalCacheMu.Unlock()
@@ -529,6 +553,8 @@ func CheckInterfaceBinding(ctx context.Context, profile string) error {
 	}
 	return checkInterfaceBindingWith(ctx, configPath, func(ctx context.Context) (string, error) {
 		return EgressInterface(ctx, profile)
+	}, func(path string) (string, error) {
+		return BoundInterfaceWithOptions(path, allowedPort)
 	}, func(path, physical string) bool {
 		return BindingMatchesWithOptions(path, physical, allowedPort)
 	})
@@ -538,9 +564,10 @@ func checkInterfaceBindingWith(
 	ctx context.Context,
 	configPath string,
 	physical func(context.Context) (string, error),
+	boundFn func(string) (string, error),
 	matches func(string, string) bool,
 ) error {
-	bound, err := BoundInterface(configPath)
+	bound, err := boundFn(configPath)
 	if err != nil {
 		return err
 	}

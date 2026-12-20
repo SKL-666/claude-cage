@@ -110,16 +110,18 @@ func TestInspectVMLayoutAcceptsVirtioFSOnVZWithReadOnlyAgentKit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.profile, "workbench.json"), []byte(wb), 0600); err != nil {
 		t.Fatal(err)
 	}
-	resolvedShared, _ := filepath.EvalSymlinks(sharedDir)
-	resolvedSkills, _ := filepath.EvalSymlinks(skillsDir)
+	roMounts := cage.ResolveAgentKitMounts(s.profile)
+	if len(roMounts) != 2 {
+		t.Fatalf("expected 2 staged agent-kit mounts, got %+v", roMounts)
+	}
 	instDir := filepath.Join(s.profile, "state", "lima", cage.InstanceName(s.profile, workspace))
 	if err := os.MkdirAll(instDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	limaYAML := "vmType: vz\nmountType: virtiofs\nmounts:\n" +
 		"  - location: " + workspace + "\n    mountPoint: " + guestPath(workspace) + "\n    writable: true\n" +
-		"  - location: " + resolvedShared + "\n    mountPoint: " + cage.GuestAgentKitMountPoint + "\n    writable: false\n" +
-		"  - location: " + resolvedSkills + "\n    mountPoint: " + cage.GuestSkillsMountPoint + "\n    writable: false\n"
+		"  - location: " + roMounts[0].Location + "\n    mountPoint: " + roMounts[0].MountPoint + "\n    writable: false\n" +
+		"  - location: " + roMounts[1].Location + "\n    mountPoint: " + roMounts[1].MountPoint + "\n    writable: false\n"
 	if err := os.WriteFile(filepath.Join(instDir, "lima.yaml"), []byte(limaYAML), 0600); err != nil {
 		t.Fatal(err)
 	}

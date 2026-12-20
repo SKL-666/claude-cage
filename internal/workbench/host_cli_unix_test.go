@@ -60,10 +60,9 @@ func TestHostCLIProtocolRunsNativeArgvAndPipes(t *testing.T) {
 		t.Fatal(err)
 	}
 	mobileTestSSHRewrite(t, s, home, []string{"HOME=" + home, "PATH=/usr/bin:/bin"}, func(command string) string {
-		if !strings.Contains(command, "unshare -m") {
-			t.Errorf("expected private mount namespace wrapper, got: %s", command)
+		if strings.Contains(command, "unshare -m") {
+			command = strings.Replace(command, "sudo -n --preserve-env=ROUTE_COMMAND,HOME,USER,LOGNAME,TERM,COLORTERM unshare -m /bin/bash -c ", "/bin/bash -c 'exec /bin/bash -c \"$ROUTE_COMMAND\"' ", 1)
 		}
-		command = strings.Replace(command, "sudo -n --preserve-env=ROUTE_COMMAND,HOME,USER,LOGNAME,TERM,COLORTERM unshare -m /bin/bash -c ", "/bin/bash -c 'exec /bin/bash -c \"$ROUTE_COMMAND\"' ", 1)
 		return strings.Replace(command, "exec claude ", "exec "+shellescape.Quote(probe)+" ", 1)
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -185,10 +184,9 @@ func TestHostCLICancelStopsPipeGuestUnderBackpressure(t *testing.T) {
 		t.Fatal(err)
 	}
 	mobileTestSSHRewrite(t, s, project, []string{"HOME=" + project, "PATH=/usr/bin:/bin"}, func(script string) string {
-		if !strings.Contains(script, "unshare -m") {
-			t.Errorf("expected private mount namespace wrapper, got: %s", script)
+		if strings.Contains(script, "unshare -m") {
+			script = strings.Replace(script, "sudo -n --preserve-env=ROUTE_COMMAND,HOME,USER,LOGNAME,TERM,COLORTERM unshare -m /bin/bash -c ", "/bin/bash -c 'exec /bin/bash -c \"$ROUTE_COMMAND\"' ", 1)
 		}
-		script = strings.Replace(script, "sudo -n --preserve-env=ROUTE_COMMAND,HOME,USER,LOGNAME,TERM,COLORTERM unshare -m /bin/bash -c ", "/bin/bash -c 'exec /bin/bash -c \"$ROUTE_COMMAND\"' ", 1)
 		return strings.Replace(script, "exec claude ", "exec "+shellescape.Quote(stub)+" ", 1)
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -115,3 +115,31 @@ func TestSharedClipboardDisabledByDefault(t *testing.T) {
 		t.Fatalf("POST /api/clipboard/files default status = %d, want 403", recPost.Code)
 	}
 }
+
+func TestMonitorSafetyChecksNonMainBrowsersInHeadlessMode(t *testing.T) {
+	s, gate := tabOpenMonitorServer(t)
+	inactive := false
+	obs := headlessGuestObservation(t, s, &inactive, nil)
+	obs.BrowserServiceState = "inactive"
+	obs.AccountBrowserUnits = []string{"desktop-0123456789abcdef01234567.service"}
+	obs.AccountBrowserProcesses = []browserProcessObservation{
+		{PID: 4242, Comm: "firefox-esr", ProxyEnvPresent: []string{"HTTPS_PROXY"}},
+	}
+	s.safetyProbeControl = func(context.Context, string) ([]byte, error) {
+		return json.Marshal(obs)
+	}
+	s.mu.Lock()
+	s.safety.VerifiedAt = time.Now().Add(-time.Minute)
+	s.mu.Unlock()
+	s.monitorSafetyWithProbe(func(context.Context, cage.Config) (string, error) { return "8.8.8.8", nil })
+	if status := gate.Status(); status.Mode != cage.GateClosed {
+		t.Fatalf("leaked proxy env in account browser must close gate, got %+v", status)
+	}
+
+	// Unknown main browser state must require browser probe even if bool is false.
+	obsUnknown := headlessGuestObservation(t, s, &inactive, nil)
+	obsUnknown.BrowserServiceState = "unknown"
+	if !browserProbeRequired(obsUnknown) {
+		t.Fatal("unknown browser_service_state must require browser probe")
+	}
+}

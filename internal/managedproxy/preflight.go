@@ -127,13 +127,18 @@ func reserveMixedUDP(tcp net.Listener) (int, func(), error) {
 // The active profile's proxy configuration, control socket, and running core
 // are never modified.
 func StartPreflight(ctx context.Context, profile string, s Store, selected string) (*PreflightProxy, error) {
-	if _, err := s.Route(); err != nil {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.RouteForProfile(profile); err != nil {
 		return nil, err
 	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && runtime.GOOS != "linux" {
 		return nil, errors.New("内置代理不支持当前系统")
 	}
-	iface, err := ChooseEgressInterface(ctx, selected, preflightPhysicalInterface)
+	_, trustedUtun, _, _ := readProfileNetworkPreferences(profile)
+	iface, err := ChooseEgressInterfaceWithOptions(ctx, selected, trustedUtun, preflightPhysicalInterface)
 	if err != nil {
 		return nil, err
 	}
@@ -188,12 +193,12 @@ func StartPreflight(ctx context.Context, profile string, s Store, selected strin
 	candidate := s
 	candidate.Port = port
 	candidate.Auth = Token()
-	raw, err := candidate.runtimeWithSocket(sockPath)
+	raw, err := candidate.runtimeWithSocketAndLoopback(sockPath, allowedPort)
 	if err != nil {
 		cleanupFiles()
 		return nil, err
 	}
-	raw, err = BindInterface(raw, iface)
+	raw, err = BindInterfaceWithOptions(raw, iface, allowedPort)
 	if err != nil {
 		cleanupFiles()
 		return nil, err
@@ -264,7 +269,7 @@ func StartPreflight(ctx context.Context, profile string, s Store, selected strin
 			cleanup()
 			return nil, errors.Join(errors.New("代理核心启动超时，请查看私有代理日志"), lastErr)
 		case <-ticker.C:
-			lastErr = checkRunningSocket(ctx, sockPath, iface, candidate)
+			lastErr = checkRunningSocketWithLoopbackPort(ctx, sockPath, iface, candidate, allowedPort)
 			if lastErr == nil {
 				// /configs can still report a port after a UDP bind failure
 				// has caused Mihomo to close the matching TCP listener.

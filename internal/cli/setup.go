@@ -79,13 +79,12 @@ Options:
 
 // The software of the base, as agent-vm.setup.sh names it
 // (AGENT_VM_INSTALL_<NAME>).
-var software = []string{"python", "node", "ruby", "rust", "golang", "docker", "firefox", "gh", "claude", "opencode", "codex", "vibe", "pi",
+var software = []string{"python", "node", "ruby", "rust", "golang", "docker", "firefox", "gh", "claude", "opencode", "codex", "agy", "claudecodeui", "chrome", "route-a", "vibe", "pi",
 	"code-server", "code-claude", "code-opencode", "code-codex", "code-vibe", "mcp-playwright"}
 
-// The default set. Opt-in: Ruby, Rust, Go, Pi (released several times a
-// week), Playwright MCP (a second browser-driving server, whose tools cost
-// context in every agent), and code-server with its extensions (an editor
-// most use on the host).
+// The default set for standalone agent-vm. Cage explicitly passes Route A tools
+// (codex, agy, claudecodeui) via --preinstall in cmd/cage/workload_vm.go and
+// cmd/cage/main.go; users may also pass --preinstall=route-a,agy,claudecodeui.
 var defaultSoftware = []string{"python", "node", "docker", "firefox", "gh", "claude", "opencode", "codex", "vibe"}
 
 // skipPrereqs is for tests, on hosts without KVM.
@@ -105,6 +104,10 @@ func (in install) nodeNeededBy() string {
 	switch {
 	case in["codex"]:
 		return "Codex CLI requires npm"
+	case in["claudecodeui"]:
+		return "claudecodeui requires npm"
+	case in["route-a"]:
+		return "Route A tools require npm"
 	case in["mcp-playwright"]:
 		return "Playwright MCP uses npx"
 	case in["pi"]:

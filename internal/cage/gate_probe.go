@@ -51,8 +51,14 @@ func WithColdStartProbe(ctx context.Context) context.Context {
 	return context.WithValue(ctx, coldStartProbeKey{}, true)
 }
 
+// IsColdStartProbe reports whether ctx carries the cold-start / post-wake budget.
+func IsColdStartProbe(ctx context.Context) bool {
+	cold, _ := ctx.Value(coldStartProbeKey{}).(bool)
+	return cold
+}
+
 func exitProbeTimeoutForContext(ctx context.Context) time.Duration {
-	if cold, _ := ctx.Value(coldStartProbeKey{}).(bool); cold {
+	if IsColdStartProbe(ctx) {
 		return coldStartExitProbeTimeout
 	}
 	return exitProbeRequestTimeout
@@ -793,9 +799,11 @@ func (g *EgressGate) dialDiagnostic(ctx context.Context) (net.Conn, error) {
 // This synthetic HTTP service terminates guest input locally. It constructs
 // fixed upstream probes instead of forwarding a CONNECT target, URL, query,
 // body or headers. It is not a proxy to allowlisted shared CDN addresses.
+const diagnosticColdProbeTimeout = 20 * time.Second
+
 func (g *EgressGate) serveDiagnostic(parent context.Context, conn net.Conn, fault bool) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(diagnosticProbeTimeout + time.Second))
+	_ = conn.SetDeadline(time.Now().Add(diagnosticColdProbeTimeout + 2*time.Second))
 	ctx, cancel := context.WithTimeout(parent, diagnosticProbeTimeout)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -806,10 +814,16 @@ func (g *EgressGate) serveDiagnostic(parent context.Context, conn net.Conn, faul
 	}
 	defer req.Body.Close()
 	host := strings.TrimSuffix(strings.ToLower(req.Host), ":80")
-	if req.Method != "GET" || host != DiagnosticHost || req.URL.IsAbs() || req.URL.RawQuery != "" || req.ContentLength > 0 || len(req.TransferEncoding) != 0 ||
+	allowQuery := req.URL.RawQuery == "" || (req.URL.Path == "/egress" && req.URL.RawQuery == "cold=1")
+	if req.Method != "GET" || host != DiagnosticHost || req.URL.IsAbs() || !allowQuery || req.ContentLength > 0 || len(req.TransferEncoding) != 0 ||
 		(req.URL.Path != "/" && req.URL.Path != "/egress" && req.URL.Path != "/dns" && req.URL.Path != "/browser-check") {
 		writeDiagnostic(conn, 400, map[string]string{"error": "fixed_probe_only"})
 		return
+	}
+	if req.URL.Path == "/egress" && req.URL.RawQuery == "cold=1" {
+		cancel()
+		ctx, cancel = context.WithTimeout(WithColdStartProbe(parent), diagnosticColdProbeTimeout)
+		defer cancel()
 	}
 	if req.URL.Path == "/browser-check" {
 		writeDiagnosticResponse(conn, 200, "text/html; charset=utf-8", browserCheckPage)

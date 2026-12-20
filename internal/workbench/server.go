@@ -55,6 +55,8 @@ type Server struct {
 	instanceID              string
 	clientOnly              bool
 	desktopEntry            bool
+	allowHostCommands       bool
+	hostCommandsConflict    string
 	appUpdateConfigPath     string
 	windowOwners            map[int]bool
 	remote                  *desktopclient.Gateway
@@ -126,41 +128,43 @@ type Server struct {
 	// safetyProbeControl stands in for the guest safety probe's SSH command in tests.
 	safetyProbeControl func(context.Context, string) ([]byte, error)
 	// tailnetTool stands in for the running Tailscale plugin in tests.
-	tailnetTool             func(context.Context, string, json.RawMessage) (*mcp.CallToolResult, error)
-	hostViewMu              sync.Mutex
-	hostViewKeyData         []byte
-	projectErrors           []projectShareError
-	clientMounts            map[string]*guestClientMount
-	clientWorkspace         string
-	safety                  safetyState
-	recovery                networkRecovery
-	wakeNotify              chan struct{}
-	locations               map[string]Location
-	monitorCancel           context.CancelFunc
-	networkMonitorDone      chan struct{}
-	projectOperationWaiters int
-	monitorSafetyOp         sync.Mutex
-	safetyOp                sync.Mutex
-	networkPaused           bool
-	proxyNetworkLost        bool
-	proxyNetworkRetry       time.Time
-	proxyRebindFailures     int
-	proxyRebindNIC          string
-	pendingProxyRefresh     *pendingProxyRefresh // Accessed by serialized proxy operations.
+	tailnetTool               func(context.Context, string, json.RawMessage) (*mcp.CallToolResult, error)
+	hostViewMu                sync.Mutex
+	hostViewKeyData           []byte
+	projectErrors             []projectShareError
+	clientMounts              map[string]*guestClientMount
+	clientWorkspace           string
+	safety                    safetyState
+	recovery                  networkRecovery
+	wakeNotify                chan struct{}
+	wakeSafetyNotify          chan struct{}
+	wakeNetworkNotify         chan struct{}
+	locations                 map[string]Location
+	monitorCancel             context.CancelFunc
+	networkMonitorDone        chan struct{}
+	projectOperationWaiters   int
+	monitorSafetyOp           sync.Mutex
+	safetyOp                  sync.Mutex
+	networkPaused             bool
+	proxyNetworkLost          bool
+	proxyNetworkRetry         time.Time
+	proxyRebindFailures       int
+	proxyRebindNIC            string
+	pendingProxyRefresh       *pendingProxyRefresh // Accessed by serialized proxy operations.
 	proxyInterfaceLost        bool
 	proxyInterfaceError       string
 	proxyProbeTransientMisses int
-	proxyBindingCheck       proxyBindingCheck
-	checkCancel             context.CancelFunc
-	lifeContext             context.Context
-	lifeCancel              context.CancelFunc
-	monitors                sync.WaitGroup
-	activities              sync.WaitGroup
-	closeOnce               sync.Once
-	closeErr                error
-	deviceReset             deviceResetHooks
-	abandonedVMState        func(context.Context, string) (bool, error)
-	controlPublished        bool
+	proxyBindingCheck         proxyBindingCheck
+	checkCancel               context.CancelFunc
+	lifeContext               context.Context
+	lifeCancel                context.CancelFunc
+	monitors                  sync.WaitGroup
+	activities                sync.WaitGroup
+	closeOnce                 sync.Once
+	closeErr                  error
+	deviceReset               deviceResetHooks
+	abandonedVMState          func(context.Context, string) (bool, error)
+	controlPublished          bool
 
 	// guestUpdateGeneration changes whenever an attach, update or stop
 	// decides guestUpdateRequired, so a slower version query cannot
@@ -227,6 +231,23 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 			_ = json.Unmarshal(b, &s.preferences)
 		} else if os.IsNotExist(e) {
 			s.preferences.HostPluginsOff = desktopclient.HostCommandsPlugin
+		}
+		if !s.allowHostCommands {
+			off := hostPluginsOff(s.preferences)
+			commandsEnabledInFile := !slices.Contains(off, desktopclient.HostCommandsPlugin)
+			hasLegacyGrant := s.hostGrantStore().Allowed(desktopclient.HostGrantPlugin+desktopclient.HostCommandsPlugin, desktopclient.HostCommandsPermissions)
+			if (s.preferences.HostTools && commandsEnabledInFile) || hasLegacyGrant {
+				var reasons []string
+				if s.preferences.HostTools && commandsEnabledInFile {
+					reasons = append(reasons, "旧配置开启了主机命令插件（commands）")
+				}
+				if hasLegacyGrant {
+					reasons = append(reasons, "检测到遗留的 plugin:commands 持久授权")
+				}
+				s.hostCommandsConflict = strings.Join(reasons, "；") + "。路线 A 已强制禁用客机到宿主机 Shell 执行权，请在宿主工具页面确认并撤销旧授权。"
+				diagnostics.Log("warn", "host-tools", s.hostCommandsConflict)
+			}
+			s.preferences.HostPluginsOff = pluginOffList(s.preferences, desktopclient.HostCommandsPlugin, false)
 		}
 		if !s.storageRecoveryStatus().Required {
 			if err = s.prepareEnvironment(); err != nil {
@@ -590,7 +611,11 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"keyboard":         s.preferences.Keyboard, "auto_timezone": s.preferences.AutoTimezone, "job": s.jobs.snapshot(),
 		"location": s.location, "network_error": s.currentNetworkErrorLocked(), "can_restore": e == nil,
 		"network_paused": s.networkPaused, "network_open": s.networkOpenLocked(time.Now()),
-		"safety": s.safety, "environment_update_required": s.guestUpdateRequired, "environment_update_error": s.guestUpdateError,
+		"host_commands_blocked":  !s.allowHostCommands,
+		"host_commands_conflict": s.hostCommandsConflict,
+		"exit_policy_acceptance": s.safety.ExitAcceptance,
+		"project_mount_types":    s.projectMountTypesLocked(),
+		"safety":                 s.safety, "environment_update_required": s.guestUpdateRequired, "environment_update_error": s.guestUpdateError,
 	}
 	// environment_directory is the transfer folder used by existing layouts.
 	// The unlocked local agent needs the previous storage path for storage.set.
@@ -618,7 +643,11 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) hostInterfaces(w http.ResponseWriter, r *http.Request) {
-	list, err := managedproxy.ListHostNICs(r.Context())
+	s.mu.Lock()
+	trustedRaw := s.preferences.TrustedUtunInterfaces
+	s.mu.Unlock()
+	trusted, _ := managedproxy.NormalizeTrustedUtunInterfaces(trustedRaw)
+	list, err := managedproxy.ListHostNICsWithOptions(r.Context(), trusted)
 	if err != nil {
 		requestError(w, err)
 		return
@@ -662,6 +691,15 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
 	input.AutoDismissHostTerminals = s.preferences.AutoDismissHostTerminals
 	input.EgressInterface = s.preferences.EgressInterface
+	input.EnableGuestBrowser = s.preferences.EnableGuestBrowser
+	input.EnableSharedClipboard = s.preferences.EnableSharedClipboard
+	input.ClaudeDefaultMode = s.preferences.ClaudeDefaultMode
+	input.TrustedUtunInterfaces = s.preferences.TrustedUtunInterfaces
+	input.LocalUpstreamProxy = s.preferences.LocalUpstreamProxy
+	input.ProjectMountMode = s.preferences.ProjectMountMode
+	input.EnableAgentKitMount = s.preferences.EnableAgentKitMount
+	input.AgentKitAgentsMD = s.preferences.AgentKitAgentsMD
+	input.AgentKitSkillsDir = s.preferences.AgentKitSkillsDir
 	s.mu.Unlock()
 	// Clients predating the DNS options keep the saved ones.
 	if current, err := loadConfig(s.configPath); err == nil {

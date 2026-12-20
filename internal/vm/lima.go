@@ -895,7 +895,10 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 		}
 		profile := filepath.Dir(configPath)
 		existing := fromLima(inst)
-		roMounts := cage.ResolveAgentKitMounts(profile)
+		roMounts, stageErr := cage.PrepareAgentKitStage(profile)
+		if stageErr != nil {
+			return stageErr
+		}
 		merged := make([]Mount, 0, len(existing.Mounts)+len(roMounts))
 		hadAgentKit := false
 		for _, m := range existing.Mounts {
@@ -906,6 +909,11 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 			merged = append(merged, m)
 		}
 		useVirtioFS := runtime.GOOS == "darwin" && existing.VMType == limatype.VZ && cage.ProjectMountMode(profile) != ReverseSSHFS
+		if useVirtioFS {
+			for i := range merged {
+				merged[i].SSHFS = nil
+			}
+		}
 		for _, ro := range roMounts {
 			m := Mount{Location: ro.Location, MountPoint: ro.MountPoint, Writable: false}
 			if !useVirtioFS {

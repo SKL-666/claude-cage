@@ -184,8 +184,12 @@ func startLinuxCore(ctx context.Context, profile string, s Store) error {
 	if err != nil {
 		return err
 	}
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return err
+	}
 	path := filepath.Join(Dir(profile), "config.yaml")
-	if BindingMatches(path, name) && Running(ctx, profile, s) {
+	if BindingMatchesWithOptions(path, name, allowedPort) && Running(ctx, profile, s) {
 		return nil
 	}
 	if err := Validate(ctx, profile, s); err != nil {
@@ -210,7 +214,7 @@ func startLinuxCore(ctx context.Context, profile string, s Store) error {
 	if err != nil {
 		return err
 	}
-	b, err = BindInterface(b, name)
+	b, err = BindInterfaceWithOptions(b, name, allowedPort)
 	if err != nil {
 		return err
 	}

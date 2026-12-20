@@ -166,6 +166,10 @@ setup_done() {
       ;;
     gh) gh --version </dev/null >/dev/null ;;
     claude) DISABLE_AUTOUPDATER=1 "$HOME/.local/bin/claude" --version </dev/null >/dev/null ;;
+    codex) "$HOME/.local/bin/codex" --version </dev/null >/dev/null ;;
+    agy) "$HOME/.local/bin/agy" --version </dev/null >/dev/null ;;
+    claudecodeui) [[ -x "$HOME/.local/bin/cloudcli" || -x "$HOME/.local/bin/claude-code-ui" ]] || command -v cloudcli >/dev/null || command -v claude-code-ui >/dev/null ;;
+    chrome) command -v google-chrome-stable >/dev/null || command -v google-chrome >/dev/null ;;
     editor) code-server --version --config /dev/null </dev/null >/dev/null && [[ -s "$HOME/.local/share/code-server/Machine/settings.json" ]] ;;
     *) return 1 ;;
   esac
@@ -431,21 +435,80 @@ JSON
   fi
   sudo install -d -m 0755 /usr/local/libexec
   cat << 'MODE_HELPER' | sudo tee /usr/local/libexec/set-claude-mode > /dev/null
-#!/usr/bin/env bash
-set -euo pipefail
-mode="${1:-}"
-case "$mode" in
-  acceptEdits|default|bypassPermissions) ;;
-  *)
-    echo "usage: set-claude-mode <acceptEdits|default|bypassPermissions>" >&2
-    exit 2
-    ;;
-esac
-sudo mkdir -p /etc/claude-code
-python3 - "$mode" <<'PYMODE' | sudo tee /etc/claude-code/managed-settings.json > /dev/null
-import json, sys
-print(json.dumps({"permissions": {"defaultMode": sys.argv[1]}, "tui": "fullscreen", "channelsEnabled": True}, indent=2))
-PYMODE
+#!/usr/bin/env python3
+import json, os, sys, tempfile
+from pathlib import Path
+
+VALID = ("acceptEdits", "default", "bypassPermissions")
+
+def atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def load_obj(path):
+    if not path.exists():
+        return {}
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return {}
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return obj
+
+if len(sys.argv) != 2 or sys.argv[1] not in VALID:
+    print("usage: set-claude-mode <acceptEdits|default|bypassPermissions>", file=sys.stderr)
+    sys.exit(2)
+mode = sys.argv[1]
+managed = Path(os.environ.get("CLAUDE_MANAGED_SETTINGS_PATH", "/etc/claude-code/managed-settings.json"))
+data = load_obj(managed)
+perms = data.get("permissions")
+if not isinstance(perms, dict):
+    perms = {}
+perms["defaultMode"] = mode
+data["permissions"] = perms
+data.setdefault("tui", "fullscreen")
+data.setdefault("channelsEnabled", True)
+atomic_write(managed, data)
+
+candidates = []
+if os.environ.get("HOME"):
+    candidates.append(Path(os.environ["HOME"]) / ".local/share/code-server/Machine/settings.json")
+su = os.environ.get("SUDO_USER")
+if su and su != "root":
+    try:
+        import pwd
+        p = Path(pwd.getpwnam(su).pw_dir) / ".local/share/code-server/Machine/settings.json"
+        if p not in candidates:
+            candidates.append(p)
+    except KeyError:
+        pass
+for ep in candidates:
+    if ep.exists():
+        ed = load_obj(ep)
+        ed["claudeCode.initialPermissionMode"] = mode
+        ed["claudeCode.allowDangerouslySkipPermissions"] = (mode == "bypassPermissions")
+        atomic_write(ep, ed)
+
+actual = (load_obj(managed).get("permissions") or {}).get("defaultMode")
+if actual != mode:
+    print(f"readback mismatch: got {actual!r}, want {mode!r}", file=sys.stderr)
+    sys.exit(1)
+print(actual)
 MODE_HELPER
   sudo chmod 0755 /usr/local/libexec/set-claude-mode
 fi
@@ -456,41 +519,56 @@ if [[ "$INSTALL_OPENCODE" == "1" || "$INSTALL_CODE_OPENCODE" == "1" ]]; then
   echo 'export PATH=$HOME/.opencode/bin:$PATH' >> ~/.zshenv
 fi
 
-if [[ "$INSTALL_CODEX" == "1" ]]; then
+if [[ "$INSTALL_CODEX" == "1" ]] && ! setup_done codex; then
   if [[ "$INSTALL_NODE" != "1" ]]; then
-    echo "Skipping Codex CLI: requires Node.js (re-run setup with Node.js enabled)." >&2
-  else
-    echo "Installing Codex CLI..."
-    mkdir -p "$HOME/.local"
-    npm install --prefix "$HOME/.local" --global @openai/codex </dev/null
+    echo "ERROR: Codex CLI requires Node.js (re-run setup with Node.js enabled)." >&2
+    exit 1
   fi
+  echo "Installing Codex CLI..."
+  mkdir -p "$HOME/.local/bin"
+  npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @openai/codex </dev/null
+  "$HOME/.local/bin/codex" --version </dev/null
+  setup_finished codex
 fi
 
-if [[ "$INSTALL_AGY" == "1" ]]; then
-  if [[ "$INSTALL_NODE" != "1" ]]; then
-    echo "Skipping Antigravity CLI (agy): requires Node.js." >&2
+if [[ "$INSTALL_AGY" == "1" ]] && ! setup_done agy; then
+  echo "Installing Antigravity CLI (agy)..."
+  mkdir -p "$HOME/.local/bin"
+  if [[ -n "${AGY_INSTALL_CMD:-}" ]]; then
+    sh -ec "$AGY_INSTALL_CMD" </dev/null
   else
-    echo "Installing Antigravity CLI (agy)..."
-    mkdir -p "$HOME/.local"
-    if [[ -n "${AGY_INSTALL_CMD:-}" ]]; then
-      sh -ec "$AGY_INSTALL_CMD" </dev/null
-    else
-      npm install --prefix "$HOME/.local" --global "${AGY_NPM_PACKAGE:-@antigravity/cli}" </dev/null || echo "Note: agy package unavailable from npm registry; supply AGY_INSTALL_CMD or install agy binary into ~/.local/bin/agy." >&2
-    fi
+    AGY_INSTALLER_URL="${AGY_INSTALLER_URL:-https://antigravity.google/cli/install.sh}"
+    agy_tmp="$(mktemp)"
+    trap 'rm -f "$agy_tmp"' RETURN 2>/dev/null || true
+    curl -fsSL "$AGY_INSTALLER_URL" -o "$agy_tmp"
+    rm -f "$HOME/.local/bin/agy"
+    bash "$agy_tmp" --dir "$HOME/.local/bin" </dev/null
+    rm -f "$agy_tmp"
   fi
+  "$HOME/.local/bin/agy" --version </dev/null
+  setup_finished agy
 fi
 
-if [[ "$INSTALL_CLAUDECODEUI" == "1" ]]; then
+if [[ "$INSTALL_CLAUDECODEUI" == "1" ]] && ! setup_done claudecodeui; then
   if [[ "$INSTALL_NODE" != "1" ]]; then
-    echo "Skipping claudecodeui (@cloudcli-ai/cloudcli): requires Node.js." >&2
-  else
-    echo "Installing claudecodeui (@cloudcli-ai/cloudcli)..."
-    mkdir -p "$HOME/.local"
-    npm install --prefix "$HOME/.local" --global @cloudcli-ai/cloudcli </dev/null
+    echo "ERROR: claudecodeui (@cloudcli-ai/cloudcli) requires Node.js." >&2
+    exit 1
   fi
+  echo "Installing claudecodeui (@cloudcli-ai/cloudcli)..."
+  mkdir -p "$HOME/.local/bin"
+  npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @cloudcli-ai/cloudcli </dev/null
+  if [[ -x "$HOME/.local/bin/cloudcli" ]]; then
+    "$HOME/.local/bin/cloudcli" --version </dev/null >/dev/null 2>&1 || "$HOME/.local/bin/cloudcli" --help </dev/null >/dev/null
+  elif [[ -x "$HOME/.local/bin/claude-code-ui" ]]; then
+    "$HOME/.local/bin/claude-code-ui" --version </dev/null >/dev/null 2>&1 || "$HOME/.local/bin/claude-code-ui" --help </dev/null >/dev/null
+  else
+    echo "ERROR: claudecodeui binary (cloudcli / claude-code-ui) not found after install." >&2
+    exit 1
+  fi
+  setup_finished claudecodeui
 fi
 
-if [[ "$INSTALL_CHROME" == "1" ]]; then
+if [[ "$INSTALL_CHROME" == "1" ]] && ! setup_done chrome; then
   echo "Installing official Linux google-chrome-stable on demand..."
   if [[ -x /usr/local/libexec/install-chrome ]]; then
     /usr/local/libexec/install-chrome
@@ -503,6 +581,8 @@ if [[ "$INSTALL_CHROME" == "1" ]]; then
     apt_get install -y --no-install-recommends "$tmp_chrome/chrome.deb"
     rm -rf "$tmp_chrome"
   fi
+  (command -v google-chrome-stable >/dev/null || command -v google-chrome >/dev/null)
+  setup_finished chrome
 fi
 
 if [[ "$INSTALL_VIBE" == "1" ]]; then
@@ -709,8 +789,8 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]] && ! setup_done editor; then
   # the user settings.
   if [[ "$INSTALL_CODE_CLAUDE" == "1" ]]; then
     jq -c '. + {
-      "claudeCode.allowDangerouslySkipPermissions": true,
-      "claudeCode.initialPermissionMode": "bypassPermissions"
+      "claudeCode.allowDangerouslySkipPermissions": false,
+      "claudeCode.initialPermissionMode": "acceptEdits"
     }' "$cs_machine" > "$cs_machine.tmp"
     mv "$cs_machine.tmp" "$cs_machine"
   fi

@@ -42,6 +42,16 @@ async function renewSession() {
   }
   return sessionRenewal;
 }
+if (typeof window !== "undefined") {
+  window.__cageNotifySystemWake = async () => {
+    const response = await fetch("/api/system/wake", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: connectionHeaders("/system/wake"),
+    });
+    return { ok: response.ok, status: response.status };
+  };
+}
 export async function api(path, body, method, headers = {}, { signal } = {}) {
   const connection = getClientContext().connection_id;
   const options = {

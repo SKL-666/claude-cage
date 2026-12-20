@@ -350,6 +350,10 @@ func runningStageError(err error) string {
 }
 
 func checkRunning(ctx context.Context, profile string, s Store) error {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return err
+	}
 	if _, err := s.RouteForProfile(profile); err != nil {
 		return err
 	}
@@ -357,10 +361,14 @@ func checkRunning(ctx context.Context, profile string, s Store) error {
 	if err != nil || bound == "" {
 		return &coreError{stage: "readiness.bound-interface", err: err}
 	}
-	return checkRunningSocket(ctx, Socket(profile), bound, s)
+	return checkRunningSocketWithLoopbackPort(ctx, Socket(profile), bound, s, allowedPort)
 }
 
 func checkRunningSocket(ctx context.Context, socketPath, bound string, s Store) error {
+	return checkRunningSocketWithLoopbackPort(ctx, socketPath, bound, s, 0)
+}
+
+func checkRunningSocketWithLoopbackPort(ctx context.Context, socketPath, bound string, s Store, allowedLoopbackPort int) error {
 	var cfg struct {
 		Port         int    `json:"mixed-port"`
 		Interface    string `json:"interface-name"`
@@ -388,7 +396,7 @@ func checkRunningSocket(ctx context.Context, socketPath, bound string, s Store) 
 		return &coreError{stage: "readiness.selection"}
 	}
 	if s.HasRelayGroups() {
-		hops, err := s.ResolveRoute()
+		hops, err := s.resolveRoute(s.blockedNodesWithLoopbackPort(allowedLoopbackPort), 1)
 		if err != nil {
 			return err
 		}

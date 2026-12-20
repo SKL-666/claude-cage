@@ -189,6 +189,25 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 				return nil, browserInputError{err}
 			}
 			input.Workspace = guestPath(workspace)
+			if activeOut, stateErr := s.guest(ctx, "systemctl is-active browser-session.service 2>/dev/null || true"); stateErr == nil && strings.TrimSpace(string(activeOut)) != "active" {
+				if action == "editor-restart" {
+					if _, restartErr := s.guest(ctx, "sudo -n systemctl restart code-editor.service"); restartErr != nil {
+						return nil, restartErr
+					}
+					return []byte(`{"restarted":true,"headless":true}`), nil
+				}
+				// Start browser stack on demand when opening editor in headless mode.
+				if _, startErr := s.guest(ctx, "sudo -n systemctl start browser-web-viewer.socket browser-display.service browser-window-manager.service browser-session.service"); startErr != nil {
+					return nil, startErr
+				}
+				deadline := time.Now().Add(15 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := s.guest(ctx, "systemctl is-active --quiet browser-session.service"); err == nil {
+						break
+					}
+					time.Sleep(250 * time.Millisecond)
+				}
+			}
 		}
 		body, _ = json.Marshal(input)
 	}

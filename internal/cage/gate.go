@@ -339,7 +339,7 @@ func (g *EgressGate) Renew(reportID string) error {
 
 func (g *EgressGate) armReportLeaseLocked(report SafetyReport) {
 	now := time.Now()
-	expiry := report.CreatedAt.Add(SafetyReportLifetime)
+	expiry := report.EffectiveExpiry()
 	// An in-process report can carry both clocks. Bound the lease by both
 	// so its published wall deadline never extends past the report's expiry.
 	remaining := min(GateLease, expiry.Sub(now), expiry.Round(0).Sub(now))

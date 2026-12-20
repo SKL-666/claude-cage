@@ -36,21 +36,53 @@ import (
 var guestSafetyProbe string
 
 type safetyState struct {
-	interruption       *networkInterruption
-	pauseVersion       uint64
-	monitorError       string
+	interruption          *networkInterruption
+	pauseVersion          uint64
+	monitorError          string
 	lastWakeAt            time.Time
 	lastFullSafetyCheckAt time.Time
 	lastVerifiedRunID     string
-	lastVerifiedConfig string
-	lastVerifiedNIC    string
-	lastVerifiedExitIP string
-	lastVerifiedReport *cage.SafetyReport
-	Gate               *cage.GateStatus   `json:"gate,omitempty"`
-	Report             *cage.SafetyReport `json:"report,omitempty"`
-	Error              string             `json:"error,omitempty"`
-	ExitIP             string             `json:"exit_ip,omitempty"`
-	VerifiedAt         time.Time          `json:"verified_at,omitempty"`
+	lastVerifiedConfig    string
+	lastVerifiedNIC       string
+	lastVerifiedExitIP    string
+	lastVerifiedReport    *cage.SafetyReport
+	Gate                  *cage.GateStatus           `json:"gate,omitempty"`
+	Report                *cage.SafetyReport         `json:"report,omitempty"`
+	Error                 string                     `json:"error,omitempty"`
+	ExitIP                string                     `json:"exit_ip,omitempty"`
+	ExitAcceptance        *cage.ExitPolicyAcceptance `json:"exit_acceptance,omitempty"`
+	VerifiedAt            time.Time                  `json:"verified_at,omitempty"`
+}
+
+func evaluateExitPolicyAcceptance(policy exitpolicy.Policy, observed map[string]string, accountRoutesSeparate bool) *cage.ExitPolicyAcceptance {
+	norm := policy.Normalized()
+	staticConfigured := norm.Mode == "static" && norm.IP != ""
+	consistent := len(observed) > 0
+	var first string
+	for _, ip := range observed {
+		if ip == "" {
+			consistent = false
+			continue
+		}
+		if first == "" {
+			first = ip
+		} else if ip != first {
+			consistent = false
+		}
+	}
+	if staticConfigured && first != norm.IP {
+		consistent = false
+	}
+	return &cage.ExitPolicyAcceptance{
+		Mode:                  norm.Mode,
+		Scope:                 norm.Scope,
+		BoundIP:               norm.IP,
+		StaticIPConfigured:    staticConfigured,
+		SamplesConsistent:     consistent,
+		ObservedIPs:           observed,
+		AccountRoutesSeparate: accountRoutesSeparate,
+		RouteAFixedIPVerified: staticConfigured && consistent && !accountRoutesSeparate,
+	}
 }
 
 type networkObservation struct {
@@ -60,6 +92,12 @@ type networkObservation struct {
 	Reason    string `json:"reason,omitempty"`
 	Retryable *bool  `json:"retryable,omitempty"`
 }
+type browserProcessObservation struct {
+	PID             int      `json:"pid"`
+	Comm            string   `json:"comm"`
+	ProxyEnvPresent []string `json:"proxy_env_present,omitempty"`
+}
+
 type guestObservation struct {
 	TZ                  string             `json:"tz"`
 	Lang                string             `json:"lang"`
@@ -88,15 +126,19 @@ type guestObservation struct {
 
 	// Direct DNS transports, host-side endpoints and resolver configuration,
 	// which the host network layer cannot observe from denied connections alone.
-	LinkLocalConnected     *bool               `json:"link_local_connected,omitempty"`
-	ProxyEndpointConnected *bool               `json:"proxy_endpoint_connected,omitempty"`
-	DNSUDPAttempted        bool                `json:"dns_udp_attempted,omitempty"`
-	DNSTCPConnected        *bool               `json:"dns_tcp_connected,omitempty"`
-	DoTConnected           *bool               `json:"dot_connected,omitempty"`
-	Resolvers              resolverObservation `json:"resolvers,omitempty"`
-	IPv6GlobalAddresses    *int                `json:"ipv6_global_addresses,omitempty"`
-	BrowserServiceActive   *bool               `json:"browser_service_active,omitempty"`
-	ProxyEnvPresent        []string            `json:"proxy_env_present,omitempty"`
+	LinkLocalConnected      *bool                       `json:"link_local_connected,omitempty"`
+	ProxyEndpointConnected  *bool                       `json:"proxy_endpoint_connected,omitempty"`
+	DNSUDPAttempted         bool                        `json:"dns_udp_attempted,omitempty"`
+	DNSTCPConnected         *bool                       `json:"dns_tcp_connected,omitempty"`
+	DoTConnected            *bool                       `json:"dot_connected,omitempty"`
+	Resolvers               resolverObservation         `json:"resolvers,omitempty"`
+	IPv6GlobalAddresses     *int                        `json:"ipv6_global_addresses,omitempty"`
+	BrowserServiceActive    *bool                       `json:"browser_service_active,omitempty"`
+	BrowserServiceState     string                      `json:"browser_service_state,omitempty"`
+	AccountBrowserUnits     []string                    `json:"account_browser_units,omitempty"`
+	AccountBrowserProcesses []browserProcessObservation `json:"account_browser_processes,omitempty"`
+	StandaloneBrowsers      []browserProcessObservation `json:"standalone_browsers,omitempty"`
+	ProxyEnvPresent         []string                    `json:"proxy_env_present,omitempty"`
 }
 type resolverObservation struct {
 	Count    *int  `json:"count"`
@@ -1171,7 +1213,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 		s.mu.Lock()
 		options := locationOptions(s.preferences)
 		s.mu.Unlock()
-		loc, err := probeLocation(ctx, cfg, options)
+		loc, err := probeLocation(cage.WithColdStartProbe(ctx), cfg, options)
 		if err != nil {
 			return err
 		}
@@ -1388,7 +1430,13 @@ func (s *Server) runSafetyCheck() (returned error) {
 			set("browser_settings", cage.CheckUnknown, browserErr.Error(), remedy)
 		}
 	} else {
-		set("browser_settings", cage.CheckPassed, "无头模式运行：客机显示与浏览器服务未启动，已跳过浏览器探针（其余网络与环境边界校验正常执行）", "")
+		if issue, leaked := nonMainBrowserIssue(boundary); leaked {
+			set("browser_settings", cage.CheckFailed, issue, "关闭含代理变量残留的浏览器进程，确认仅通过宿主透明网关联网后重试")
+		} else if summary := activeNonMainBrowserSummary(boundary); summary != "" {
+			set("browser_settings", cage.CheckPassed, "无头模式：主浏览器未启动；检测到活动独立/账号浏览器并已核验零代理变量残留（"+summary+"）", "")
+		} else {
+			set("browser_settings", cage.CheckPassed, "无头模式运行：主浏览器、独立账号浏览器及独立浏览器进程均未启动，已跳过浏览器探针（其余网络与环境边界校验正常执行）", "")
+		}
 	}
 	s.setMessage("正在演练代理失败；现有代理进程保持运行…")
 	faultStart, err := client.SetObservedFault(ctx, owned, true)
@@ -1432,9 +1480,47 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	hostIP, hostErr := cage.ProbeExitIP(probeCtx, cfg)
 	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=host-exit error=%v ip=%s", hostErr, hostIP))
-	result, message := cage.CheckPassed, "终端、浏览器与宿主检测出口均未命中大陆网段，定位为非中国大陆且符合已保存的 IP 变化规则；此结论限于检测采样"
+	observedSamples := map[string]string{
+		"host":     hostIP,
+		"terminal": network.Egress.IP,
+	}
+	if browserActive {
+		observedSamples["browser"] = browser.Network.IP
+	}
+	accountSeparate := false
+	if accounts, accErr := s.loadClaudeAccounts(); accErr == nil {
+		for _, a := range accounts.Accounts {
+			if strings.TrimSpace(a.ProxyNodeID) != "" || a.DesktopDedicatedNetwork {
+				accountSeparate = true
+				break
+			}
+		}
+	}
+	acceptance := evaluateExitPolicyAcceptance(cfg.ExitPolicy, observedSamples, accountSeparate)
+	report.ExitAcceptance = acceptance
+	sampleSummary := fmt.Sprintf("host=%s terminal=%s", hostIP, network.Egress.IP)
+	if browserActive {
+		sampleSummary += " browser=" + browser.Network.IP
+	}
+	result, message := cage.CheckPassed, ""
+	if acceptance.RouteAFixedIPVerified {
+		message = fmt.Sprintf("静态唯一 IP 基准 %s，本次采样一致（%s）；此结论限于检测采样", acceptance.BoundIP, sampleSummary)
+	} else if acceptance.StaticIPConfigured {
+		message = fmt.Sprintf("静态唯一 IP 基准 %s，采样：%s", acceptance.BoundIP, sampleSummary)
+		if !acceptance.SamplesConsistent {
+			message += "（各入口采样 IP 不一致）"
+		}
+		if acceptance.AccountRoutesSeparate {
+			message += "（部分账号配置了独立出口线路，尚未满足全账号唯一 IP 验收）"
+		}
+	} else {
+		message = fmt.Sprintf("动态地区策略（mode=%s, scope=%s），未配置静态唯一 IP 基准，尚未满足路线 A 唯一 IP 验收；采样：%s", acceptance.Mode, acceptance.Scope, sampleSummary)
+		if !acceptance.SamplesConsistent {
+			message += "（同地区不同入口采样 IP 不同）"
+		}
+	}
 	if !browserActive {
-		message = "无头模式：终端与宿主检测出口均未命中大陆网段，定位为非中国大陆且符合已保存的 IP 变化规则；此结论限于检测采样"
+		message = "无头模式：" + message
 	}
 	if missing := incompleteExitSamplesWithBrowser(hostIP, hostErr, network.Egress, network.err, browser.Network, browserErr, browserActive); missing != "" {
 		result, message = cage.CheckUnknown, missing
@@ -1465,6 +1551,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 	s.publishReport(report)
 	s.mu.Lock()
 	s.safety.ExitIP = hostIP
+	s.safety.ExitAcceptance = acceptance
 	s.mu.Unlock()
 	if err = report.Authorizes(state.RunID, cfg.Fingerprint(), time.Now()); err != nil {
 		return err
@@ -1483,7 +1570,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	granted = true
 	s.publishGate(state)
-	boundNIC, _ := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"))
+	boundNIC, _ := s.boundProxyInterface(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"))
 	savedReport := report
 	savedReport.Checks = append([]cage.SafetyCheck(nil), report.Checks...)
 	s.mu.Lock()
@@ -1553,7 +1640,7 @@ func (s *Server) tryFastWakeSafetyCheck(expected networkRecovery) (bool, error) 
 	// Verify physical uplink NIC and mihomo binding did not change across sleep.
 	configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
 	currentNIC, err := s.proxyEgressInterface(ctx)
-	if err != nil || currentNIC == "" || prevNIC == "" || currentNIC != prevNIC || !proxyBindingMatches(configPath, currentNIC) {
+	if err != nil || currentNIC == "" || prevNIC == "" || currentNIC != prevNIC || !s.proxyBindingMatchesForProfile(configPath, currentNIC) {
 		return false, errors.New("physical uplink changed or unverified across wake")
 	}
 	// Verify live host proxy exit IP is unchanged and still satisfies exit policy
@@ -1617,13 +1704,19 @@ func (s *Server) tryFastWakeSafetyCheck(expected networkRecovery) (bool, error) 
 		}
 	}
 	now := time.Now()
+	baselineAt := prevReport.CreatedAt
+	if prevReport.FastRenewal && !prevReport.BaselineCreatedAt.IsZero() {
+		baselineAt = prevReport.BaselineCreatedAt
+	}
 	report := cage.SafetyReport{
-		Policy:        cage.SafetyPolicyVersion,
-		ID:            randomToken()[:32],
-		RunID:         state.RunID,
-		CheckID:       state.CheckID,
-		Configuration: cfg.Fingerprint(),
-		CreatedAt:     now,
+		Policy:            cage.SafetyPolicyVersion,
+		ID:                randomToken()[:32],
+		RunID:             state.RunID,
+		CheckID:           state.CheckID,
+		Configuration:     cfg.Fingerprint(),
+		CreatedAt:         now,
+		FastRenewal:       true,
+		BaselineCreatedAt: baselineAt,
 	}
 	for _, check := range prevReport.Checks {
 		if !check.Critical {
@@ -1648,8 +1741,6 @@ func (s *Server) tryFastWakeSafetyCheck(expected networkRecovery) (bool, error) 
 		case "exit_consistency":
 			updated.CheckedAt = now
 			updated.Evidence = "唤醒快速续期：配置指纹、物理网卡与实时出口 IP 均未变化且符合出口策略"
-		case "fail_closed":
-			updated.Evidence = "唤醒快速续期：同运行实例配置与物理网卡未变，沿用本次启动已验证的故障关闭基线（免注入演练）"
 		}
 		report.Checks = append(report.Checks, updated)
 	}
@@ -1889,7 +1980,12 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 			issue = "浏览器配置检查未通过：" + mismatch
 		}
 	} else if issue == "" {
-		timing.stage("browser_settings_skipped_headless")
+		if leakedMsg, leaked := nonMainBrowserIssue(guest); leaked {
+			issue = leakedMsg
+			timing.stage("browser_settings_non_main_failed")
+		} else {
+			timing.stage("browser_settings_skipped_headless")
+		}
 	}
 	if issue != "" {
 		timing.result = "observation_failed"
@@ -1911,7 +2007,42 @@ const guestProbeRetryDelay = 500 * time.Millisecond
 // browser-session.service is inactive allows skipping the browser probe
 // (Headless mode); missing or active status fails safe and keeps the check.
 func browserProbeRequired(obs guestObservation) bool {
+	if obs.BrowserServiceState == "unknown" {
+		return true
+	}
 	return obs.BrowserServiceActive == nil || *obs.BrowserServiceActive
+}
+
+func nonMainBrowserIssue(obs guestObservation) (string, bool) {
+	for _, proc := range obs.AccountBrowserProcesses {
+		if len(proc.ProxyEnvPresent) > 0 {
+			return fmt.Sprintf("独立账号浏览器 %s (pid=%d) 检测到代理变量残留（%s）", proc.Comm, proc.PID, strings.Join(proc.ProxyEnvPresent, ", ")), true
+		}
+	}
+	for _, proc := range obs.StandaloneBrowsers {
+		if len(proc.ProxyEnvPresent) > 0 {
+			return fmt.Sprintf("独立浏览器进程 %s (pid=%d) 检测到代理变量残留（%s）", proc.Comm, proc.PID, strings.Join(proc.ProxyEnvPresent, ", ")), true
+		}
+	}
+	return "", false
+}
+
+func activeNonMainBrowserSummary(obs guestObservation) string {
+	var parts []string
+	if len(obs.AccountBrowserUnits) > 0 {
+		parts = append(parts, "units="+strings.Join(obs.AccountBrowserUnits, ","))
+	}
+	if len(obs.AccountBrowserProcesses) > 0 {
+		parts = append(parts, fmt.Sprintf("account_procs=%d", len(obs.AccountBrowserProcesses)))
+	}
+	if len(obs.StandaloneBrowsers) > 0 {
+		names := make([]string, 0, len(obs.StandaloneBrowsers))
+		for _, p := range obs.StandaloneBrowsers {
+			names = append(names, fmt.Sprintf("%s:%d", p.Comm, p.PID))
+		}
+		parts = append(parts, "standalone="+strings.Join(names, ","))
+	}
+	return strings.Join(parts, " ")
 }
 
 func guestEnvironmentBoundaryIssue(v guestObservation) string {

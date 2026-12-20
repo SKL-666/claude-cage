@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -73,6 +74,14 @@ func resolveGitWorktreeCommonRoot(dir string) string {
 	return filepath.Dir(commonDir)
 }
 
+func normalizeHostPath(path string) string {
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
 func pathWithinOrEqual(child, parent string) bool {
 	c := filepath.Clean(child)
 	p := filepath.Clean(parent)
@@ -82,75 +91,210 @@ func pathWithinOrEqual(child, parent string) bool {
 	return strings.HasPrefix(c, p+string(filepath.Separator))
 }
 
-// projectIsolationMaskPaths computes the guest mount paths that belong to
-// OTHER mounted projects and therefore must be masked inside this session's
-// private `unshare -m` mount namespace. It preserves the active workspace, any
-// explicitly authorized extra folders (e.g. --add-dir), `<repo>/.worktrees/*`
-// under the active repo, and an already-authorized parent repo for a linked
-// git worktree.
-func projectIsolationMaskPaths(allowedHostPaths, mountedHostPaths []string) []string {
-	if len(allowedHostPaths) == 0 || len(mountedHostPaths) == 0 {
-		return nil
+type ancestorMaskView struct {
+	MountGuestPath  string
+	AllowGuestPaths []string
+}
+
+type projectIsolationPlan struct {
+	MaskGuestPaths []string
+	AncestorViews  []ancestorMaskView
+}
+
+func (p projectIsolationPlan) empty() bool {
+	return len(p.MaskGuestPaths) == 0 && len(p.AncestorViews) == 0
+}
+
+// buildProjectIsolationPlan separates mounted project directories into:
+//   - MaskGuestPaths: mounted dirs completely unrelated to any allowed path
+//     (replaced with an empty unreadable read-only tmpfs).
+//   - AncestorViews: mounted dirs that are a strict ancestor of one or more
+//     allowed subpaths (replaced with a minimal read-only tmpfs re-exposing
+//     ONLY the allowed subpaths, hiding all sibling directories).
+//
+// When allowedHostPaths is empty (e.g. global CLI mode), ALL mounted project
+// directories are masked.
+func buildProjectIsolationPlan(allowedHostPaths, mountedHostPaths []string) projectIsolationPlan {
+	if len(mountedHostPaths) == 0 {
+		return projectIsolationPlan{}
+	}
+	type mountedEntry struct {
+		raw      string
+		resolved string
 	}
 	mountedSet := make(map[string]bool, len(mountedHostPaths))
-	cleanMounted := make([]string, 0, len(mountedHostPaths))
+	cleanMounted := make([]mountedEntry, 0, len(mountedHostPaths))
 	for _, m := range mountedHostPaths {
 		if m == "" {
 			continue
 		}
-		cm := filepath.Clean(m)
-		if !mountedSet[cm] {
-			mountedSet[cm] = true
-			cleanMounted = append(cleanMounted, cm)
+		raw := filepath.Clean(m)
+		resolved := normalizeHostPath(raw)
+		if !mountedSet[raw] {
+			mountedSet[raw] = true
+			cleanMounted = append(cleanMounted, mountedEntry{raw: raw, resolved: resolved})
 		}
 	}
+	sort.Slice(cleanMounted, func(i, j int) bool {
+		return cleanMounted[i].resolved < cleanMounted[j].resolved
+	})
+
 	cleanAllowed := make([]string, 0, len(allowedHostPaths)+2)
+	allowedSet := make(map[string]bool, len(allowedHostPaths)+2)
+	addAllowed := func(p string) {
+		if p == "" {
+			return
+		}
+		cp := normalizeHostPath(p)
+		if !allowedSet[cp] {
+			allowedSet[cp] = true
+			cleanAllowed = append(cleanAllowed, cp)
+		}
+	}
 	for _, a := range allowedHostPaths {
 		if a == "" {
 			continue
 		}
-		ca := filepath.Clean(a)
-		cleanAllowed = append(cleanAllowed, ca)
+		ca := normalizeHostPath(a)
+		addAllowed(ca)
 		if commonRoot := resolveGitWorktreeCommonRoot(ca); commonRoot != "" {
-			cr := filepath.Clean(commonRoot)
+			cr := normalizeHostPath(commonRoot)
 			// Only include the parent git repo if it is itself an exact mounted share.
 			for _, m := range cleanMounted {
-				if m == cr {
-					cleanAllowed = append(cleanAllowed, cr)
+				if m.resolved == cr {
+					addAllowed(cr)
 					break
 				}
 			}
 		}
 	}
-	if len(cleanAllowed) == 0 {
-		return nil
-	}
-	seenGuest := map[string]bool{}
-	var maskGuest []string
+
+	var plan projectIsolationPlan
+	ancestorMounts := make([]string, 0)
 	for _, m := range cleanMounted {
-		related := false
+		exactOrUnderAllowed := false
+		var strictChildren []string
 		for _, a := range cleanAllowed {
-			if pathWithinOrEqual(a, m) || pathWithinOrEqual(m, a) {
-				related = true
+			if pathWithinOrEqual(m.resolved, a) {
+				exactOrUnderAllowed = true
+				break
+			}
+			if pathWithinOrEqual(a, m.resolved) && a != m.resolved {
+				strictChildren = append(strictChildren, a)
+			}
+		}
+		if exactOrUnderAllowed {
+			continue
+		}
+		gp := guestPath(m.raw)
+		if gp == "" || gp == "/" {
+			continue
+		}
+		if len(strictChildren) > 0 {
+			seenChild := map[string]bool{}
+			var allowGuest []string
+			for _, ch := range strictChildren {
+				cgp := guestPath(ch)
+				// Also include relative path anchored at raw mount when macOS /var -> /private/var differs.
+				if rel, relErr := filepath.Rel(m.resolved, ch); relErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+					cgp = guestPath(filepath.Join(m.raw, rel))
+				}
+				if cgp != "" && cgp != gp && !seenChild[cgp] {
+					seenChild[cgp] = true
+					allowGuest = append(allowGuest, cgp)
+				}
+			}
+			sort.Strings(allowGuest)
+			plan.AncestorViews = append(plan.AncestorViews, ancestorMaskView{
+				MountGuestPath:  gp,
+				AllowGuestPaths: allowGuest,
+			})
+			ancestorMounts = append(ancestorMounts, m.resolved)
+			continue
+		}
+		coveredByAncestor := false
+		for _, am := range ancestorMounts {
+			if pathWithinOrEqual(m.resolved, am) {
+				coveredByAncestor = true
 				break
 			}
 		}
-		if related {
+		if coveredByAncestor {
 			continue
 		}
-		gp := guestPath(m)
-		if gp != "" && gp != "/" && !seenGuest[gp] {
-			seenGuest[gp] = true
-			maskGuest = append(maskGuest, gp)
-		}
+		plan.MaskGuestPaths = append(plan.MaskGuestPaths, gp)
 	}
-	sort.Strings(maskGuest)
-	return maskGuest
+	sort.Slice(plan.AncestorViews, func(i, j int) bool {
+		if len(plan.AncestorViews[i].MountGuestPath) != len(plan.AncestorViews[j].MountGuestPath) {
+			return len(plan.AncestorViews[i].MountGuestPath) < len(plan.AncestorViews[j].MountGuestPath)
+		}
+		return plan.AncestorViews[i].MountGuestPath < plan.AncestorViews[j].MountGuestPath
+	})
+	sort.Strings(plan.MaskGuestPaths)
+	return plan
 }
 
-func projectMountMaskSetup(maskGuestPaths []string) string {
+// projectIsolationMaskPaths returns the guest mount paths masked completely
+// for compatibility with existing callers and tests.
+func projectIsolationMaskPaths(allowedHostPaths, mountedHostPaths []string) []string {
+	return buildProjectIsolationPlan(allowedHostPaths, mountedHostPaths).MaskGuestPaths
+}
+
+func projectMountMaskSetup(plan projectIsolationPlan) string {
 	var b strings.Builder
-	for _, gp := range maskGuestPaths {
+	for viewIdx, view := range plan.AncestorViews {
+		mq := shellescape.Quote(view.MountGuestPath)
+		stage := fmt.Sprintf("/tmp/.cage-iso-$$-%d", viewIdx)
+		sq := shellescape.Quote(stage)
+		b.WriteString("if [ -d ")
+		b.WriteString(mq)
+		b.WriteString(" ]; then\n")
+		b.WriteString("  rm -rf ")
+		b.WriteString(sq)
+		b.WriteString("\n  mkdir -p -m 0700 ")
+		b.WriteString(sq)
+		b.WriteString("\n")
+		for idx, agp := range view.AllowGuestPaths {
+			aq := shellescape.Quote(agp)
+			slot := shellescape.Quote(fmt.Sprintf("%s/%d", stage, idx))
+			b.WriteString("  if [ -d ")
+			b.WriteString(aq)
+			b.WriteString(" ]; then mkdir -p ")
+			b.WriteString(slot)
+			b.WriteString(" && mount --bind ")
+			b.WriteString(aq)
+			b.WriteString(" ")
+			b.WriteString(slot)
+			b.WriteString("; fi\n")
+		}
+		b.WriteString("  umount -l ")
+		b.WriteString(mq)
+		b.WriteString(" 2>/dev/null || true\n")
+		b.WriteString("  mount -t tmpfs -o rw,size=64k,mode=0555 tmpfs ")
+		b.WriteString(mq)
+		b.WriteString("\n")
+		for idx, agp := range view.AllowGuestPaths {
+			aq := shellescape.Quote(agp)
+			slot := shellescape.Quote(fmt.Sprintf("%s/%d", stage, idx))
+			b.WriteString("  if [ -d ")
+			b.WriteString(slot)
+			b.WriteString(" ]; then mkdir -p ")
+			b.WriteString(aq)
+			b.WriteString(" && mount --bind ")
+			b.WriteString(slot)
+			b.WriteString(" ")
+			b.WriteString(aq)
+			b.WriteString(" && umount -l ")
+			b.WriteString(slot)
+			b.WriteString(" 2>/dev/null || true; fi\n")
+		}
+		b.WriteString("  mount -o remount,ro ")
+		b.WriteString(mq)
+		b.WriteString("\n  rm -rf ")
+		b.WriteString(sq)
+		b.WriteString("\nfi\n")
+	}
+	for _, gp := range plan.MaskGuestPaths {
 		q := shellescape.Quote(gp)
 		b.WriteString("if [ -d ")
 		b.WriteString(q)
@@ -163,35 +307,48 @@ func projectMountMaskSetup(maskGuestPaths []string) string {
 	return b.String()
 }
 
-// wrapProjectMountNamespace isolates a guest session in a private mount
-// namespace (`unshare -m`, `mount --make-rprivate /`) that detaches and masks
-// all non-current mounted projects with empty unreadable read-only tmpfs
-// overlays before dropping root back to the invoking guest UID via setpriv.
-// Fails closed (`set -eu`): never falls back to running unisolated.
-func wrapProjectMountNamespace(maskGuestPaths []string, command string) string {
+// wrapProjectIsolationPlan isolates a guest session in a private mount
+// namespace (`unshare -m`, `mount --make-rprivate /`), masks unrelated projects
+// and sibling dirs inside mounted ancestor dirs, and drops back to the invoking
+// UID with `--no-new-privs` so setuid `sudo` cannot escape the mount namespace.
+// Returns command unchanged only when there are zero paths to isolate.
+func wrapProjectIsolationPlan(plan projectIsolationPlan, command string) string {
+	if plan.empty() {
+		return command
+	}
 	enter := "set -eu\nmount --make-rprivate /\n" +
-		projectMountMaskSetup(maskGuestPaths) +
-		`exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups /bin/bash -c '` + accountNamespaceRunPayload + `'`
+		projectMountMaskSetup(plan) +
+		`exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups --no-new-privs /bin/bash -c '` + accountNamespaceRunPayload + `'`
 	return "exec env ROUTE_COMMAND=" + shellescape.Quote(command) +
 		" sudo -n --preserve-env=ROUTE_COMMAND,HOME,USER,LOGNAME,TERM,COLORTERM unshare -m /bin/bash -c " + shellescape.Quote(enter)
 }
 
-func (s *Server) sessionMaskGuestPaths(allowedHostPaths ...string) []string {
-	envDir := filepath.Clean(s.environmentDir())
+// wrapProjectMountNamespace isolates a guest session in a private mount
+// namespace masking maskGuestPaths before dropping root with --no-new-privs.
+func wrapProjectMountNamespace(maskGuestPaths []string, command string) string {
+	return wrapProjectIsolationPlan(projectIsolationPlan{MaskGuestPaths: maskGuestPaths}, command)
+}
+
+func (s *Server) sessionIsolationPlan(allowedHostPaths ...string) projectIsolationPlan {
+	envDir := normalizeHostPath(s.environmentDir())
 	s.mu.Lock()
 	mounted := make([]string, 0, len(s.projectShares))
 	for path := range s.projectShares {
-		if filepath.Clean(path) != envDir {
+		if normalizeHostPath(path) != envDir {
 			mounted = append(mounted, path)
 		}
 	}
 	s.mu.Unlock()
 	if saved, err := s.projectPaths(); err == nil {
 		for _, p := range saved {
-			if !isClientMountPath(p) && filepath.Clean(p) != envDir {
+			if !isClientMountPath(p) && normalizeHostPath(p) != envDir {
 				mounted = append(mounted, p)
 			}
 		}
 	}
-	return projectIsolationMaskPaths(allowedHostPaths, mounted)
+	return buildProjectIsolationPlan(allowedHostPaths, mounted)
+}
+
+func (s *Server) sessionMaskGuestPaths(allowedHostPaths ...string) []string {
+	return s.sessionIsolationPlan(allowedHostPaths...).MaskGuestPaths
 }

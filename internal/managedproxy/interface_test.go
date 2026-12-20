@@ -156,6 +156,7 @@ func TestCheckInterfaceBindingReportsStaleAndMatches(t *testing.T) {
 	}
 	err := checkInterfaceBindingWith(context.Background(), path,
 		func(context.Context) (string, error) { return "wlp4s0", nil },
+		BoundInterface,
 		BindingMatches,
 	)
 	var stale *StaleInterfaceError
@@ -167,6 +168,7 @@ func TestCheckInterfaceBindingReportsStaleAndMatches(t *testing.T) {
 	}
 	if err := checkInterfaceBindingWith(context.Background(), path,
 		func(context.Context) (string, error) { return "enx001122", nil },
+		BoundInterface,
 		BindingMatches,
 	); err != nil {
 		t.Fatalf("matching interface returned error: %v", err)
@@ -174,6 +176,7 @@ func TestCheckInterfaceBindingReportsStaleAndMatches(t *testing.T) {
 	offlineErr := errors.New("未找到可用的物理 IPv4 网卡")
 	if err := checkInterfaceBindingWith(context.Background(), path,
 		func(context.Context) (string, error) { return "", offlineErr },
+		BoundInterface,
 		BindingMatches,
 	); !errors.Is(err, offlineErr) {
 		t.Fatalf("offline error = %v, want %v", err, offlineErr)

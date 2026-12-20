@@ -7,8 +7,8 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 usage:
-  agent-dispatch codex [--cwd DIR] [--worktree TASK_ID] [--sandbox read-only|workspace-write] [--review] [--resume ID] "<task>"
-  agent-dispatch agy   [--cwd DIR] [--worktree TASK_ID] [--mode plan|accept-edits|auto] [--server] [--conversation ID] "<task>"
+  agent-dispatch codex [--cwd DIR] [--worktree TASK_ID] [--reuse-worktree] [--sandbox read-only|workspace-write|danger-full-access] [--review] [--resume ID] [--keep-log] -- "<task>"
+  agent-dispatch agy   [--cwd DIR] [--worktree TASK_ID] [--reuse-worktree] [--mode plan|accept-edits|auto] [--server] [--conversation ID] [--keep-log] -- "<task>"
 EOF
   exit 2
 }
@@ -19,6 +19,7 @@ shift
 
 cwd="$PWD"
 worktree=""
+reuse_worktree=0
 sandbox="read-only"
 review=0
 resume_id=""
@@ -39,6 +40,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || usage
       worktree="$2"
       shift 2
+      ;;
+    --reuse-worktree)
+      reuse_worktree=1
+      shift
       ;;
     --sandbox|-s)
       [ "$#" -ge 2 ] || usage
@@ -96,54 +101,102 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$worker" in
-  codex|agy) ;;
+  codex)
+    case "$sandbox" in
+      read-only|workspace-write|danger-full-access) ;;
+      *) echo "invalid --sandbox value: $sandbox" >&2; exit 2 ;;
+    esac
+    ;;
+  agy)
+    case "$agy_mode" in
+      plan|accept-edits|auto) ;;
+      *) echo "invalid --mode value: $agy_mode" >&2; exit 2 ;;
+    esac
+    ;;
   *) usage ;;
 esac
 
-if [ -n "$worktree" ]; then
-  if [[ ! "$worktree" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "invalid worktree task id: $worktree" >&2
-    exit 2
-  fi
-  repo_root="$(git -C "$cwd" rev-parse --show-toplevel)"
-  wt_dir="$repo_root/.worktrees/$worktree"
-  if [ ! -d "$wt_dir" ]; then
-    mkdir -p "$repo_root/.worktrees"
-    git -C "$repo_root" worktree add --detach "$wt_dir" HEAD >/dev/null
-  fi
-  cwd="$wt_dir"
-fi
-
+lock_dir=""
 tmp_dir="$(mktemp -d)"
 cleanup() {
+  if [ -n "$lock_dir" ] && [ -d "$lock_dir" ]; then
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
   if [ "$keep_log" != "1" ]; then
     rm -rf "$tmp_dir"
   fi
 }
 trap cleanup EXIT
 
+if [ -n "$worktree" ]; then
+  if [[ ! "$worktree" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "$worktree" == *".."* ]]; then
+    echo "invalid worktree task id: $worktree" >&2
+    exit 2
+  fi
+  repo_root="$(git -C "$cwd" rev-parse --show-toplevel)"
+  wt_dir="$repo_root/.worktrees/$worktree"
+  if [ -e "$wt_dir" ]; then
+    # Verify existing dir is registered as a worktree of this repository.
+    if ! git -C "$repo_root" worktree list --porcelain | grep -Fqx "worktree $wt_dir"; then
+      echo "REFUSED: $wt_dir exists but is not a registered git worktree of $repo_root" >&2
+      exit 2
+    fi
+    if [ "$reuse_worktree" != "1" ] && [ -n "$(git -C "$wt_dir" status --porcelain 2>/dev/null || true)" ]; then
+      echo "REFUSED: existing worktree $wt_dir has uncommitted changes (pass --reuse-worktree to continue)" >&2
+      exit 2
+    fi
+  else
+    mkdir -p "$repo_root/.worktrees"
+    git -C "$repo_root" worktree add --detach "$wt_dir" HEAD >/dev/null
+  fi
+  lock_dir="$wt_dir/.cage-dispatch.lock"
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    echo "REFUSED: worktree $wt_dir is currently locked by another dispatch task" >&2
+    lock_dir=""
+    exit 2
+  fi
+  cwd="$wt_dir"
+fi
+
 log_file="$tmp_dir/worker.log"
 last_msg="$tmp_dir/last_msg.txt"
 status=0
 
+sanitize_tail() {
+  python3 - "$1" "$2" <<'PYTAIL'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+code = sys.argv[2]
+text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+text = re.sub(r"(?i)(bearer\s+|sk-|ghp_|token[=:]\s*)[A-Za-z0-9._-]+", r"\1[REDACTED]", text)
+lines = [ln.strip() for ln in text.splitlines() if ln.strip()][-5:]
+print(f"Worker exited with code {code} without a final message.")
+if lines:
+    for ln in lines:
+        print(f"  {ln[:240]}")
+print(f"Log file: {sys.argv[1]}")
+PYTAIL
+}
+
 if [ "$worker" = "codex" ]; then
   command -v codex >/dev/null 2>&1 || { echo "codex CLI is not installed" >&2; exit 127; }
   if [ "$review" = "1" ]; then
-    cmd=(codex exec -C "$cwd" --json -o "$last_msg" review)
-    [ -n "$task" ] && cmd+=("$task")
+    cmd=(codex exec -C "$cwd" -s "$sandbox" --json -o "$last_msg" review)
+    [ -n "$task" ] && cmd+=(-- "$task")
   elif [ -n "$resume_id" ]; then
     [ -n "$task" ] || usage
-    cmd=(codex exec -C "$cwd" -s "$sandbox" --json -o "$last_msg" resume "$resume_id" "$task")
+    cmd=(codex exec -C "$cwd" -s "$sandbox" --json -o "$last_msg" resume "$resume_id" -- "$task")
   else
     [ -n "$task" ] || usage
-    cmd=(codex exec -C "$cwd" -s "$sandbox" --json -o "$last_msg" "$task")
+    cmd=(codex exec -C "$cwd" -s "$sandbox" --json -o "$last_msg" -- "$task")
   fi
   "${cmd[@]}" >"$log_file" 2>&1 || status=$?
   conclusion=""
   if [ -s "$last_msg" ]; then
     conclusion="$(cat "$last_msg")"
   else
-    conclusion="$(tail -n 30 "$log_file" || true)"
+    conclusion="$(sanitize_tail "$log_file" "$status")"
   fi
 else
   command -v agy >/dev/null 2>&1 || { echo "agy CLI is not installed" >&2; exit 127; }
@@ -156,28 +209,51 @@ else
     cmd+=(--conversation "$agy_conversation")
   fi
   (cd "$cwd" && "${cmd[@]}") >"$log_file" 2>&1 || status=$?
-  conclusion="$(python3 - "$log_file" <<'PYEXTRACT'
-import json, sys
+  conclusion="$(python3 - "$log_file" "$status" <<'PYEXTRACT'
+import json, re, sys
 from pathlib import Path
 text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+code = sys.argv[2]
 if not text:
     sys.exit(0)
-# Prefer final JSON object result/message/output field when --output-format json is emitted.
+
+def pick(obj):
+    if isinstance(obj, dict):
+        for key in ("result", "output", "message", "text", "content"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+# Try full-document JSON first (handles pretty-printed multi-line output).
+try:
+    picked = pick(json.loads(text))
+    if picked:
+        print(picked)
+        sys.exit(0)
+except ValueError:
+    pass
+
+# Fallback to NDJSON lines scanning from the end.
 for line in reversed(text.splitlines()):
     line = line.strip()
     if not line.startswith("{"):
         continue
     try:
-        obj = json.loads(line)
+        picked = pick(json.loads(line))
+        if picked:
+            print(picked)
+            sys.exit(0)
     except ValueError:
         continue
-    if isinstance(obj, dict):
-        for key in ("result", "output", "message", "text", "content"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                print(val.strip())
-                sys.exit(0)
-print("\n".join(text.splitlines()[-30:]))
+
+clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+clean = re.sub(r"(?i)(bearer\s+|sk-|ghp_|token[=:]\s*)[A-Za-z0-9._-]+", r"\1[REDACTED]", clean)
+lines = [ln.strip() for ln in clean.splitlines() if ln.strip()][-5:]
+print(f"Worker exited with code {code} without structured JSON result.")
+for ln in lines:
+    print(f"  {ln[:240]}")
+print(f"Log file: {sys.argv[1]}")
 PYEXTRACT
 )"
 fi
@@ -188,8 +264,16 @@ if [ -n "$conclusion" ]; then
 fi
 if git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   diff_stat="$(git -C "$cwd" diff --stat 2>/dev/null || true)"
+  staged_stat="$(git -C "$cwd" diff --cached --stat 2>/dev/null || true)"
+  untracked="$(git -C "$cwd" ls-files --others --exclude-standard 2>/dev/null || true)"
+  if [ -n "$staged_stat" ]; then
+    printf '\n=== git diff --cached --stat ===\n%s\n' "$staged_stat"
+  fi
   if [ -n "$diff_stat" ]; then
     printf '\n=== git diff --stat ===\n%s\n' "$diff_stat"
+  fi
+  if [ -n "$untracked" ]; then
+    printf '\n=== untracked files ===\n%s\n' "$untracked"
   fi
 fi
 if [ "$keep_log" = "1" ]; then

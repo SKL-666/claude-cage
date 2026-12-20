@@ -20,6 +20,7 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/controlapi"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
@@ -392,10 +393,8 @@ func StartGuestServices(ctx context.Context, configPath string, stdout, stderr i
 	if v := resolvedGuestTheme(profile); v != "" {
 		themePrefix = "GUEST_THEME=" + v + "\n"
 	}
-	modePrefix := ""
-	if prefs.ClaudeDefaultMode != "" {
-		modePrefix = "CLAUDE_DEFAULT_MODE=" + shellescape.Quote(prefs.ClaudeDefaultMode) + "\n"
-	}
+	effectiveMode := controlapi.EffectiveClaudeDefaultMode(prefs.ClaudeDefaultMode)
+	modePrefix := "CLAUDE_DEFAULT_MODE=" + shellescape.Quote(effectiveMode) + "\n"
 	cfg, err := cage.Load(configPath)
 	if err != nil {
 		return err

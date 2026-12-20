@@ -38,7 +38,7 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 	p, err := managedproxy.Applied(profile, cfg.ProxyURL, cfg.ProxyRevision)
 	if errors.Is(err, managedproxy.ErrLocalProxyNode) {
 		closeErr := closeManagedGates(profile)
-		_, runtimeErr := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(profile), "config.yaml"))
+		_, runtimeErr := managedproxy.BoundInterfaceForProfile(profile, filepath.Join(managedproxy.Dir(profile), "config.yaml"))
 		if errors.Is(runtimeErr, managedproxy.ErrLocalProxyNode) {
 			return errors.Join(err, closeErr, managedproxy.Stop(profile))
 		}
@@ -52,7 +52,7 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 		_ = closeManagedGates(profile)
 		return err
 	}
-	if managedproxy.BindingMatches(filepath.Join(managedproxy.Dir(profile), "config.yaml"), name) && managedproxy.Running(context.Background(), profile, p) {
+	if managedproxy.BindingMatchesForProfile(profile, filepath.Join(managedproxy.Dir(profile), "config.yaml"), name) && managedproxy.Running(context.Background(), profile, p) {
 		return nil
 	}
 	if err = closeManagedGates(profile); err != nil {

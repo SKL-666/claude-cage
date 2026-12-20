@@ -18,4 +18,7 @@ func TestExitProbeTimeoutBudgetTiers(t *testing.T) {
 	if cold <= steady {
 		t.Fatalf("cold timeout (%v) must exceed steady timeout (%v)", cold, steady)
 	}
+	if IsColdStartProbe(context.Background()) || !IsColdStartProbe(WithColdStartProbe(context.Background())) {
+		t.Fatal("IsColdStartProbe mismatch")
+	}
 }

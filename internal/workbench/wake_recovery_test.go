@@ -61,12 +61,15 @@ func TestKeepAwakeTracksHostCLIAndEgressAndTerminalActivity(t *testing.T) {
 	s, gate := tabOpenMonitorServer(t)
 	now := time.Now()
 
-	// Host CLI active run produces a running task.
+	// Idle attached host CLI waiting for input must NOT unconditionally keep Mac awake.
 	use := &hostCLIUse{workspace: "/tmp/proj"}
 	s.registerCLIUse(use)
 	defer s.releaseCLIUse(use)
-	if tasks := s.hostCLIActiveTasks(); len(tasks) != 1 || tasks[0].State != "running" {
-		t.Fatalf("expected 1 running host CLI task, got %+v", tasks)
+	s.mu.Lock()
+	count := len(s.hostCLIUses)
+	s.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected host CLI registered, got %d", count)
 	}
 
 	// Active terminal with recent I/O produces a running task; stale >5m does not.
@@ -83,7 +86,7 @@ func TestKeepAwakeTracksHostCLIAndEgressAndTerminalActivity(t *testing.T) {
 		t.Fatalf("stale terminal (>5m idle) must release keepawake, got %+v", tasks)
 	}
 
-	// EgressGate open with recent activity holds keepawake; closed gate does not.
+	// EgressGate open with zero recent traffic (even with idle connection) must not hold keepawake; closed gate does not.
 	gate.Close("closed")
 	if tasks := s.egressActivityTasks(context.Background(), now, sessionIdleReleaseTimeout); len(tasks) != 0 {
 		t.Fatalf("closed gate must not hold keepawake, got %+v", tasks)

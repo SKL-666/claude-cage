@@ -165,6 +165,14 @@ func (s Store) BlockedNodes() map[string]string {
 	return s.blockedNodesWithLoopbackPort(0)
 }
 
+func (s Store) BlockedNodesForProfile(profile string) map[string]string {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return s.blockedNodesWithLoopbackPort(0)
+	}
+	return s.blockedNodesWithLoopbackPort(allowedPort)
+}
+
 func (s Store) blockedNodesWithLoopbackPort(allowedLoopbackPort int) map[string]string {
 	local := newLocalServersWithLoopbackPort(allowedLoopbackPort)
 	blocked := map[string]string{}

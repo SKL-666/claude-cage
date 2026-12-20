@@ -164,8 +164,13 @@ fi
 if [ -x /usr/local/libexec/sync-agent-kit ]; then
   /usr/local/libexec/sync-agent-kit || echo 'agent-kit: sync skipped' >&2
 fi
-if [ -n "${CLAUDE_DEFAULT_MODE:-}" ] && [ -x /usr/local/libexec/set-claude-mode ]; then
-  sudo /usr/local/libexec/set-claude-mode "$CLAUDE_DEFAULT_MODE" || echo 'claude-mode: update skipped' >&2
+CLAUDE_DEFAULT_MODE="${CLAUDE_DEFAULT_MODE:-acceptEdits}"
+if [ -x /usr/local/libexec/set-claude-mode ]; then
+  applied_mode="$(sudo -n /usr/local/libexec/set-claude-mode "$CLAUDE_DEFAULT_MODE")"
+  if [ "$applied_mode" != "$CLAUDE_DEFAULT_MODE" ]; then
+    echo "claude-mode: expected $CLAUDE_DEFAULT_MODE, got $applied_mode" >&2
+    exit 1
+  fi
 fi
 if [ "$WORKBENCH_HEADLESS" = "1" ]; then
   printf 'Services ready (headless). Timezone=%s Locale=%s Browser=%s\n' "$CAGE_TZ" "$CAGE_LOCALE" "$BROWSER_LANG"

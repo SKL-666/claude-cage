@@ -404,17 +404,23 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		// its stdin EOF. Losing the client or locking Cage ends the guest task.
 		script = "exec " + shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", "-c", mobileSupervisor, "/", "/bin/sh", "-c", script})
 	}
+	// Isolate mounted projects inside the session BEFORE wrapping with
+	// routeAccountCommand so the innermost setpriv --no-new-privs cannot
+	// block routeAccountCommand's `sudo -n ip netns exec`.
+	if !global && project != "" {
+		allowed := append([]string{project, dir}, use.folders...)
+		allowed = append(allowed, use.extra...)
+		plan := s.sessionIsolationPlan(allowed...)
+		script = wrapProjectIsolationPlan(plan, script)
+	} else {
+		plan := s.sessionIsolationPlan()
+		script = wrapProjectIsolationPlan(plan, script)
+	}
 	if account.ID != "" {
 		script, err = s.routeAccountCommand(ctx, account.ID, script)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if !global && project != "" {
-		allowed := append([]string{project, dir}, use.folders...)
-		allowed = append(allowed, use.extra...)
-		maskPaths := s.sessionMaskGuestPaths(allowed...)
-		script = wrapProjectMountNamespace(maskPaths, script)
 	}
 	p := &hostCLIProcess{use: use}
 	run := s.lifetimeContext()

@@ -61,6 +61,9 @@ type Preferences struct {
 	// /etc/claude-code/managed-settings.json ("acceptEdits", "default", or
 	// "bypassPermissions"). Empty uses the guest default ("acceptEdits").
 	ClaudeDefaultMode string `json:"claude_default_mode,omitempty"`
+	// ClaudeDefaultModeEffective reports the actual mode enforced in the guest
+	// after normalizing empty values to "acceptEdits".
+	ClaudeDefaultModeEffective string `json:"claude_default_mode_effective,omitempty"`
 	// TrustedUtunInterfaces is an optional comma-separated allowlist of macOS
 	// utun interfaces (e.g. "utun4") permitted as egress uplinks. Empty keeps
 	// all utun interfaces excluded by default.
@@ -132,4 +135,15 @@ type Appearance struct {
 	ReducedMotion     string                 `json:"reducedMotion"`
 	SyncGuestTheme    bool                   `json:"syncGuestTheme"`
 	BlurStatusNetwork bool                   `json:"blurStatusNetwork"`
+}
+
+// EffectiveClaudeDefaultMode normalizes an empty permission preference to
+// "acceptEdits" so clearing the setting never silently retains bypassPermissions.
+func EffectiveClaudeDefaultMode(mode string) string {
+	switch mode {
+	case "default", "bypassPermissions", "acceptEdits":
+		return mode
+	default:
+		return "acceptEdits"
+	}
 }

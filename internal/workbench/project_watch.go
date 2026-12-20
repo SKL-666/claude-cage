@@ -10,7 +10,10 @@ import (
 	"github.com/rjeczalik/notify"
 )
 
-const projectWatchDebounce = 100 * time.Millisecond
+const (
+	projectWatchDebounce = 100 * time.Millisecond
+	projectWatchMaxWait  = 500 * time.Millisecond
+)
 
 var projectWatchIgnoredDirs = map[string]bool{
 	"node_modules": true,
@@ -60,6 +63,8 @@ func projectWatchShouldIgnore(root, eventPath string) bool {
 type projectFileWatcher struct {
 	root     string
 	events   chan notify.EventInfo
+	ctx      context.Context
+	cancel   context.CancelFunc
 	stopCh   chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
@@ -73,9 +78,12 @@ func startProjectFileWatcher(root string, debounce time.Duration, invalidate fun
 	if err := notify.Watch(filepath.Join(root, "..."), events, notify.Write, notify.Create, notify.Remove, notify.Rename); err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	w := &projectFileWatcher{
 		root:   root,
 		events: events,
+		ctx:    ctx,
+		cancel: cancel,
 		stopCh: make(chan struct{}),
 		done:   make(chan struct{}),
 	}
@@ -87,6 +95,7 @@ func (w *projectFileWatcher) loop(debounce time.Duration, invalidate func(contex
 	defer close(w.done)
 	var timer *time.Timer
 	var timerCh <-chan time.Time
+	var firstDirtyAt time.Time
 	dirty := map[string]struct{}{}
 	flush := func() {
 		if len(dirty) == 0 {
@@ -97,9 +106,14 @@ func (w *projectFileWatcher) loop(debounce time.Duration, invalidate func(contex
 			paths = append(paths, p)
 		}
 		clear(dirty)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		firstDirtyAt = time.Time{}
+		ctx, cancel := context.WithTimeout(w.ctx, 5*time.Second)
 		invalidate(ctx, paths)
 		cancel()
+	}
+	maxWait := projectWatchMaxWait
+	if maxWait < debounce {
+		maxWait = debounce * 5
 	}
 	for {
 		select {
@@ -119,9 +133,28 @@ func (w *projectFileWatcher) loop(debounce time.Duration, invalidate func(contex
 			if projectWatchShouldIgnore(w.root, p) {
 				continue
 			}
+			now := time.Now()
+			if firstDirtyAt.IsZero() {
+				firstDirtyAt = now
+			}
 			dirty[filepath.Dir(p)] = struct{}{}
+			wait := debounce
+			if elapsed := now.Sub(firstDirtyAt); elapsed >= maxWait {
+				wait = 0
+			} else if remaining := maxWait - elapsed; remaining < wait {
+				wait = remaining
+			}
+			if wait == 0 {
+				if timer != nil {
+					timer.Stop()
+					timer = nil
+					timerCh = nil
+				}
+				flush()
+				continue
+			}
 			if timer == nil {
-				timer = time.NewTimer(debounce)
+				timer = time.NewTimer(wait)
 				timerCh = timer.C
 			} else {
 				if !timer.Stop() {
@@ -130,7 +163,7 @@ func (w *projectFileWatcher) loop(debounce time.Duration, invalidate func(contex
 					default:
 					}
 				}
-				timer.Reset(debounce)
+				timer.Reset(wait)
 			}
 		case <-timerCh:
 			timerCh = nil
@@ -145,6 +178,7 @@ func (w *projectFileWatcher) close() {
 		return
 	}
 	w.stopOnce.Do(func() {
+		w.cancel()
 		notify.Stop(w.events)
 		close(w.stopCh)
 	})

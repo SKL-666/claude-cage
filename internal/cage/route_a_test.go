@@ -115,6 +115,39 @@ echo '{"result":"Agy final conclusion: clean plan"}'
 	if strings.Contains(text2, "NOISY_AGY_PROGRESS") {
 		t.Fatalf("agy worker noise leaked:\n%s", text2)
 	}
+
+	// 3) Reject path traversal (..) in --worktree.
+	badWT := exec.Command(dispatchPath, "agy", "--cwd", repoDir, "--worktree", "..", "--mode", "plan", "noop")
+	badWT.Env = env
+	if badOut, err := badWT.CombinedOutput(); err == nil {
+		t.Fatalf("expected --worktree .. to be rejected, got:\n%s", badOut)
+	}
+
+	// 4) Reject invalid --mode enum.
+	badMode := exec.Command(dispatchPath, "agy", "--cwd", repoDir, "--mode", "yolo", "noop")
+	badMode.Env = env
+	if badOut, err := badMode.CombinedOutput(); err == nil {
+		t.Fatalf("expected invalid --mode to be rejected, got:\n%s", badOut)
+	}
+
+	// 5) Refuse dirty existing worktree without --reuse-worktree.
+	dirtyCmd := exec.Command(dispatchPath, "agy", "--cwd", repoDir, "--worktree", "task-1", "--mode", "plan", "noop")
+	dirtyCmd.Env = env
+	if dirtyOut, err := dirtyCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected dirty worktree refusal without --reuse-worktree, got:\n%s", dirtyOut)
+	}
+
+	// 6) Multi-line pretty-printed JSON from agy parses cleanly.
+	agyPretty := "#!/usr/bin/env bash\nprintf '{\\n  \"result\": \"Multi-line JSON ok\"\\n}\\n'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyPretty), 0755); err != nil {
+		t.Fatal(err)
+	}
+	prettyCmd := exec.Command(dispatchPath, "agy", "--cwd", repoDir, "--mode", "plan", "pretty")
+	prettyCmd.Env = env
+	prettyOut, err := prettyCmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(prettyOut), "Multi-line JSON ok") {
+		t.Fatalf("multi-line agy JSON failed: err=%v out=%s", err, prettyOut)
+	}
 }
 
 func TestInstallChromeHelperUsesOfficialARM64Deb(t *testing.T) {
