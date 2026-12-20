@@ -276,21 +276,37 @@ func (e *RouteRemovedError) Error() string { return e.Message }
 // pruned automatically as long as at least one usable candidate remains; the
 // pruned count is returned so the caller can inform the user.
 func (s *Store) ImportWithPruned(name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
-	return s.importSource(name, rawURL, data, id, interval, usage, false)
+	return s.importSourceWithLoopbackPort(name, rawURL, data, id, interval, usage, false, 0)
+}
+
+func (s *Store) ImportWithPrunedForProfile(profile, name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
+	port, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return 0, err
+	}
+	return s.importSourceWithLoopbackPort(name, rawURL, data, id, interval, usage, false, port)
 }
 
 // ImportDroppingRoute refreshes a source the user accepted to disconnect for.
 // A route that loses a hop is cleared as a whole rather than shortened, so
 // traffic never moves to another exit until the user applies one.
 func (s *Store) ImportDroppingRoute(name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
-	return s.importSource(name, rawURL, data, id, interval, usage, true)
+	return s.importSourceWithLoopbackPort(name, rawURL, data, id, interval, usage, true, 0)
+}
+
+func (s *Store) ImportDroppingRouteForProfile(profile, name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
+	port, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return 0, err
+	}
+	return s.importSourceWithLoopbackPort(name, rawURL, data, id, interval, usage, true, port)
 }
 
 func (s *Store) clearRoute() {
 	s.Selected, s.Chain, s.RouteHops = "", nil, nil
 }
 
-func (s *Store) importSource(name, rawURL string, data []byte, id string, interval int, usage string, dropRoute bool) (int, error) {
+func (s *Store) importSourceWithLoopbackPort(name, rawURL string, data []byte, id string, interval int, usage string, dropRoute bool, allowedLoopbackPort int) (int, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 100 {
 		return 0, errors.New("请填写 1–100 字节的来源名称")
@@ -302,7 +318,7 @@ func (s *Store) importSource(name, rawURL string, data []byte, id string, interv
 		id = Token()[:16]
 	}
 	relays := map[string]*RelayGroup{}
-	nodes, skipped, err := parseSourceNodes(data, id, relays)
+	nodes, skipped, err := parseSourceNodesWithLoopbackPort(data, id, relays, allowedLoopbackPort)
 	if err != nil {
 		return 0, err
 	}

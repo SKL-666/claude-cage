@@ -109,6 +109,7 @@ func TestDesktopClipboardCommandIsScopedAndValidatesID(t *testing.T) {
 func TestClipboardSlotHandoffAcrossDesktopTargets(t *testing.T) {
 	s := testServer(t)
 	s.ready = true
+	s.preferences.EnableSharedClipboard = true
 	ctx1, _, release1, ok := s.acquireClipboardSlot(t.Context(), "")
 	if !ok {
 		t.Fatal("expected initial default clipboard slot")

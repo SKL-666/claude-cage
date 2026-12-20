@@ -65,6 +65,10 @@ for line in sys.stdin:
 		// from the command, so closing this loopback SSH session hangs up the
 		// foreground job exactly as closing a remote PTY does.
 		if strings.Contains(cmd, "TERM=xterm-256color") {
+			if !strings.Contains(cmd, "unshare -m") {
+				t.Errorf("expected private mount namespace wrapper, got: %s", cmd)
+			}
+			cmd = strings.Replace(cmd, "sudo -n --preserve-env=ROUTE_COMMAND,HOME,USER,LOGNAME,TERM,COLORTERM unshare -m /bin/bash -c ", "/bin/bash -c 'exec /bin/bash -c \"$ROUTE_COMMAND\"' ", 1)
 			return "/bin/sh -c " + shellescape.Quote(cmd) + "; exit $?"
 		}
 		return cmd

@@ -73,30 +73,44 @@ func safeReadOnlyHostDir(dir, profile string) (string, bool) {
 	if err != nil || !info.IsDir() {
 		return "", false
 	}
-	// Never mount filesystem root, home root, profile dir, or a directory
-	// containing CC Switch's live runtime database.
+	// Never mount filesystem root, home root, credential dirs, profile dir
+	// (or its parents/subdirectories), or a directory containing secrets or
+	// CC Switch's live runtime database.
 	if resolved == string(filepath.Separator) || filepath.Dir(resolved) == resolved {
 		return "", false
 	}
+	sep := string(filepath.Separator)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if resolvedHome, err := filepath.EvalSymlinks(home); err == nil && resolved == resolvedHome {
-			return "", false
-		}
-		if resolved == filepath.Join(home, ".cc-switch") {
-			return "", false
-		}
-	}
-	if profile != "" {
-		if absProf, err := filepath.Abs(profile); err == nil {
-			if resolvedProf, err := filepath.EvalSymlinks(absProf); err == nil {
-				if resolved == resolvedProf || strings.HasPrefix(resolvedProf, resolved+string(filepath.Separator)) {
+		if resolvedHome, err := filepath.EvalSymlinks(home); err == nil {
+			if resolved == resolvedHome {
+				return "", false
+			}
+			if resolved == filepath.Join(resolvedHome, ".cc-switch") {
+				return "", false
+			}
+			for _, forbidden := range []string{".ssh", ".gnupg", ".aws", ".codex", ".claude", ".gemini"} {
+				fp := filepath.Join(resolvedHome, forbidden)
+				if resolved == fp || strings.HasPrefix(resolved, fp+sep) {
 					return "", false
 				}
 			}
 		}
 	}
-	if _, err := os.Stat(filepath.Join(resolved, "cc-switch.db")); err == nil {
-		return "", false
+	if profile != "" {
+		if absProf, err := filepath.Abs(profile); err == nil {
+			if resolvedProf, err := filepath.EvalSymlinks(absProf); err == nil {
+				if resolved == resolvedProf ||
+					strings.HasPrefix(resolvedProf, resolved+sep) ||
+					strings.HasPrefix(resolved, resolvedProf+sep) {
+					return "", false
+				}
+			}
+		}
+	}
+	for _, secretFile := range []string{"cc-switch.db", "auth.json", "credentials.json", ".credentials.json", "id_rsa", "id_ed25519"} {
+		if _, err := os.Stat(filepath.Join(resolved, secretFile)); err == nil {
+			return "", false
+		}
 	}
 	return resolved, true
 }
@@ -129,9 +143,13 @@ func ResolveAgentKitMounts(profile string) []ReadOnlyHostMount {
 
 	var mounts []ReadOnlyHostMount
 	if agentsPath != "" {
-		agentsDir := agentsPath
-		if info, err := os.Stat(agentsPath); err == nil && !info.IsDir() {
-			agentsDir = filepath.Dir(agentsPath)
+		resolvedAgents := agentsPath
+		if r, err := filepath.EvalSymlinks(agentsPath); err == nil {
+			resolvedAgents = r
+		}
+		agentsDir := resolvedAgents
+		if info, err := os.Stat(resolvedAgents); err == nil && !info.IsDir() {
+			agentsDir = filepath.Dir(resolvedAgents)
 		}
 		if dir, ok := safeReadOnlyHostDir(agentsDir, profile); ok {
 			if info, err := os.Stat(filepath.Join(dir, "AGENTS.md")); err == nil && !info.IsDir() {

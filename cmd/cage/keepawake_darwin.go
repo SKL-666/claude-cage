@@ -42,7 +42,7 @@ func startCLIKeepAwake(parent context.Context) func() {
 				holdCancel, holdDone = hCancel, hDone
 				go func() {
 					defer close(hDone)
-					keepawake.Run(hCtx, nil)
+					keepawake.Run(hCtx, func(keepawake.State) {})
 				}()
 			}
 		}

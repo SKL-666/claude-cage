@@ -129,11 +129,11 @@ status=0
 if [ "$worker" = "codex" ]; then
   command -v codex >/dev/null 2>&1 || { echo "codex CLI is not installed" >&2; exit 127; }
   if [ "$review" = "1" ]; then
-    cmd=(codex exec review -C "$cwd" --json -o "$last_msg")
+    cmd=(codex exec -C "$cwd" --json -o "$last_msg" review)
     [ -n "$task" ] && cmd+=("$task")
   elif [ -n "$resume_id" ]; then
     [ -n "$task" ] || usage
-    cmd=(codex exec resume "$resume_id" -C "$cwd" -s "$sandbox" --json -o "$last_msg" "$task")
+    cmd=(codex exec -C "$cwd" -s "$sandbox" --json -o "$last_msg" resume "$resume_id" "$task")
   else
     [ -n "$task" ] || usage
     cmd=(codex exec -C "$cwd" -s "$sandbox" --json -o "$last_msg" "$task")

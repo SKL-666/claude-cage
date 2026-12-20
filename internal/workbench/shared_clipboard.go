@@ -298,7 +298,7 @@ func (s *Server) clipboardFileSelection(id string) clipboardFileSelection {
 func (s *Server) acquireClipboardSlot(parent context.Context, desktopID string) (context.Context, context.CancelFunc, func(), bool) {
 	for {
 		s.mu.Lock()
-		if !s.ready || s.closing {
+		if !s.ready || s.closing || !s.preferences.EnableSharedClipboard {
 			s.mu.Unlock()
 			return nil, nil, nil, false
 		}

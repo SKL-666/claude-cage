@@ -295,10 +295,9 @@ func BindInterfaceWithOptions(data []byte, name string, allowedLoopbackPort int)
 		prefetchNodeHosts(directServers, name, dnsConfig, &resolver, true)
 		for _, item := range nodes {
 			if node, ok := item.(map[string]any); ok {
-				top, _ := node["server"].(string)
 				servers := nodeServers(node)
 				dialerProxy, _ := node["dialer-proxy"].(string)
-				if isExplicitLoopbackUpstreamNode(top, servers, nodePortFromConfig(node), allowedLoopbackPort) {
+				if isExplicitLoopbackUpstreamNode(node, allowedLoopbackPort) {
 					// Exempted host-local upstream proxy (127.0.0.1:<port>) must bind
 					// loopback instead of physical NIC so IP_BOUND_IF does not break dialing.
 					node["interface-name"] = loopbackInterfaceName()
@@ -320,6 +319,7 @@ type runtimeProxyBinding struct {
 	top, dialer, iface string
 	port               int
 	servers            []string
+	raw                map[string]any
 	invalid            bool
 }
 
@@ -328,6 +328,7 @@ func (p *runtimeProxyBinding) UnmarshalYAML(node *yaml.Node) error {
 	if err := node.Decode(&config); err != nil {
 		return err
 	}
+	p.raw = config
 	p.top, _ = config["server"].(string)
 	p.port = nodePortFromConfig(config)
 	p.servers = nodeServers(config)
@@ -407,7 +408,7 @@ func BoundInterfaceWithOptions(path string, allowedLoopbackPort int) (string, er
 	}
 	local := newLocalServersWithLoopbackPort(allowedLoopbackPort)
 	for _, proxy := range config.Proxies {
-		if local.containsNodeWithPort(proxy.top, proxy.servers, proxy.port) {
+		if local.containsNodeConfig(proxy.raw, proxy.top, proxy.servers) {
 			return "", ErrLocalProxyNode
 		}
 	}
@@ -440,10 +441,10 @@ func BindingMatchesWithOptions(path, physical string, allowedLoopbackPort int) b
 	local := newLocalServersWithLoopbackPort(allowedLoopbackPort)
 	directServers := make([]string, 0, len(config.Proxies))
 	for _, proxy := range config.Proxies {
-		if proxy.invalid || local.containsNodeWithPort(proxy.top, proxy.servers, proxy.port) {
+		if proxy.invalid || local.containsNodeConfig(proxy.raw, proxy.top, proxy.servers) {
 			return false
 		}
-		if strings.TrimSpace(proxy.dialer) == "" && !isExplicitLoopbackUpstreamNode(proxy.top, proxy.servers, proxy.port, allowedLoopbackPort) {
+		if strings.TrimSpace(proxy.dialer) == "" && !isExplicitLoopbackUpstreamNode(proxy.raw, allowedLoopbackPort) {
 			directServers = append(directServers, proxy.servers...)
 		}
 	}
@@ -456,7 +457,7 @@ func BindingMatchesWithOptions(path, physical string, allowedLoopbackPort int) b
 	)
 	prefetchNodeHosts(directServers, physical, dnsConfig, &resolver, false)
 	for _, proxy := range config.Proxies {
-		if isExplicitLoopbackUpstreamNode(proxy.top, proxy.servers, proxy.port, allowedLoopbackPort) {
+		if isExplicitLoopbackUpstreamNode(proxy.raw, allowedLoopbackPort) {
 			if proxy.iface != loopbackInterfaceName() {
 				return false
 			}

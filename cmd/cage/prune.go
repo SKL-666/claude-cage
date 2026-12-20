@@ -57,20 +57,26 @@ run_step() {
   "$@" || true
 }
 
-if command -v docker >/dev/null 2>&1; then
-  if docker info >/dev/null 2>&1; then
-    run_step "docker dangling images" docker image prune -f
-    run_step "docker stopped containers" docker container prune -f
-    run_step "docker build cache" docker builder prune -f
+if command -v docker >/dev/null 2>&1 && [ -S /var/run/docker.sock ]; then
+  local_docker() {
+    DOCKER_HOST=unix:///var/run/docker.sock DOCKER_CONTEXT=default docker "$@"
+  }
+  local_sudo_docker() {
+    sudo -n env DOCKER_HOST=unix:///var/run/docker.sock DOCKER_CONTEXT=default docker "$@"
+  }
+  if local_docker info >/dev/null 2>&1; then
+    run_step "docker dangling images" local_docker image prune -f
+    run_step "docker stopped containers" local_docker container prune -f
+    run_step "docker build cache" local_docker builder prune -f
     if [ "$PRUNE_VOLUMES" = "1" ]; then
-      run_step "docker unused volumes" docker volume prune -f
+      run_step "docker unused volumes" local_docker volume prune -f
     fi
-  elif sudo -n docker info >/dev/null 2>&1; then
-    run_step "docker dangling images" sudo -n docker image prune -f
-    run_step "docker stopped containers" sudo -n docker container prune -f
-    run_step "docker build cache" sudo -n docker builder prune -f
+  elif local_sudo_docker info >/dev/null 2>&1; then
+    run_step "docker dangling images" local_sudo_docker image prune -f
+    run_step "docker stopped containers" local_sudo_docker container prune -f
+    run_step "docker build cache" local_sudo_docker builder prune -f
     if [ "$PRUNE_VOLUMES" = "1" ]; then
-      run_step "docker unused volumes" sudo -n docker volume prune -f
+      run_step "docker unused volumes" local_sudo_docker volume prune -f
     fi
   fi
 fi

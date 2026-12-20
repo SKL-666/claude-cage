@@ -413,9 +413,8 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 	if !global && project != "" {
 		allowed := append([]string{project, dir}, use.folders...)
 		allowed = append(allowed, use.extra...)
-		if maskPaths := s.sessionMaskGuestPaths(allowed...); len(maskPaths) > 0 {
-			script = wrapProjectMountNamespace(maskPaths, script)
-		}
+		maskPaths := s.sessionMaskGuestPaths(allowed...)
+		script = wrapProjectMountNamespace(maskPaths, script)
 	}
 	p := &hostCLIProcess{use: use}
 	run := s.lifetimeContext()

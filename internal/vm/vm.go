@@ -118,6 +118,7 @@ type Settings struct {
 	SSHLocalPort *int // 0 gives the port back to the backend
 	Mounts       *[]Mount
 	MountType    *string // "" goes back to the backend's default
+	VMType       *string // explicit driver persisted when required (e.g. vz for virtiofs)
 	// NoContainerd leaves out the backend's own containerd: Docker, when
 	// installed, ships its own.
 	NoContainerd bool

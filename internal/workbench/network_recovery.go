@@ -31,6 +31,9 @@ type networkRecovery struct {
 	// pressureBackoff is set when a full recheck fails while memory pressure
 	// is current. The next attempt may run before Next once that pressure clears.
 	pressureBackoff bool
+	// reason records why the gate closed so handleSystemWake only enables
+	// fastWake for post-sleep lease expirations, never arbitrary probe faults.
+	reason string
 	// fastWake marks a post-sleep lease expiry eligible for immediate
 	// fault-drill-free fast renewal when config, NIC, and exit IP are unchanged.
 	fastWake bool
@@ -74,7 +77,7 @@ func (s *Server) handleSystemWake(source string) {
 		return
 	}
 	s.safety.lastWakeAt = now
-	if s.recovery.RunID != "" && !s.networkPaused && s.recovery.Attempts == 0 {
+	if s.recovery.RunID != "" && !s.networkPaused && s.recovery.Attempts == 0 && s.recovery.reason == "检查或监测授权已到期" {
 		s.recovery.Next = now
 		s.recovery.fastWake = true
 	}
@@ -172,6 +175,7 @@ func (s *Server) scheduleNetworkRecovery(state cage.GateStatus) {
 		Epoch:         state.Epoch,
 		PauseVersion:  s.safety.pauseVersion,
 		Next:          now.Add(delay),
+		reason:        state.Reason,
 		fastWake:      fastWake,
 	}
 	if fastWake {

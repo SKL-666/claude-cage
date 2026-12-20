@@ -62,6 +62,20 @@ type proxyBindingCall struct {
 	err  error
 }
 
+func (s *Server) proxyBindingMatchesForProfile(configPath, physical string) bool {
+	s.mu.Lock()
+	raw := s.preferences.LocalUpstreamProxy
+	s.mu.Unlock()
+	if port, err := managedproxy.NormalizeLocalUpstreamProxy(raw); err == nil && port > 0 {
+		return managedproxy.BindingMatchesForProfile(s.profile, configPath, physical)
+	}
+	return proxyBindingMatches(configPath, physical)
+}
+
+func (s *Server) boundProxyInterface(configPath string) (string, error) {
+	return managedproxy.BoundInterfaceForProfile(s.profile, configPath)
+}
+
 // proxyEgressInterface is the NIC the core should be bound to. The saved
 // preference is in memory; ChooseEgressInterface applies the same automatic
 // or strict manual rule as process start and preflight.
@@ -99,7 +113,7 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 			return proxyInterfaceObservation{}
 		}
 		configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
-		bound, bindingErr := managedproxy.BoundInterface(configPath)
+		bound, bindingErr := s.boundProxyInterface(configPath)
 		if bindingErr != nil || bound == "" {
 			return proxyInterfaceObservation{}
 		}
@@ -133,7 +147,7 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 		}
 		observed.name, observed.err = s.proxyEgressInterface(ctx)
 		if observed.err == nil && observed.bound == observed.name {
-			observed.bindingMatches = proxyBindingMatches(configPath, observed.name)
+			observed.bindingMatches = s.proxyBindingMatchesForProfile(configPath, observed.name)
 		}
 		return observed
 	}
@@ -143,7 +157,7 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 	}
 	observed := proxyInterfaceObservation{configuration: cfg.Fingerprint(), jobID: job.ID}
 	configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
-	observed.bound, observed.bindingErr = managedproxy.BoundInterface(configPath)
+	observed.bound, observed.bindingErr = s.boundProxyInterface(configPath)
 	if errors.Is(observed.bindingErr, managedproxy.ErrLocalProxyNode) {
 		return observed
 	}
@@ -160,7 +174,7 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 	}
 	observed.name, observed.err = s.proxyEgressInterface(ctx)
 	if observed.err == nil && observed.bindingErr == nil && observed.bound == observed.name {
-		observed.bindingMatches = proxyBindingMatches(configPath, observed.name)
+		observed.bindingMatches = s.proxyBindingMatchesForProfile(configPath, observed.name)
 	}
 	return observed
 }
@@ -274,7 +288,7 @@ func (s *Server) checkProxyInterfaceBinding(ctx context.Context) error {
 
 func (s *Server) checkProxyInterfaceBindingName(ctx context.Context) (string, error) {
 	configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
-	bound, err := managedproxy.BoundInterface(configPath)
+	bound, err := s.boundProxyInterface(configPath)
 	if err != nil {
 		return "", err
 	}
@@ -282,7 +296,7 @@ func (s *Server) checkProxyInterfaceBindingName(ctx context.Context) (string, er
 	if err != nil {
 		return "", err
 	}
-	if !proxyBindingMatches(configPath, current) {
+	if !s.proxyBindingMatchesForProfile(configPath, current) {
 		return "", &managedproxy.StaleInterfaceError{Bound: bound, Current: current}
 	}
 	return bound, nil

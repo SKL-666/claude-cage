@@ -587,11 +587,15 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 				return err
 			}
 		}
-		importSource := p.ImportWithPruned
+		importSource := func(name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
+			return p.ImportWithPrunedForProfile(s.profile, name, rawURL, data, id, interval, usage)
+		}
 		if action == "refresh" && in.ConfirmRefresh != "" {
 			// The subscription is already downloaded through the current route;
 			// the network closes below only after the new nodes validate.
-			importSource = p.ImportDroppingRoute
+			importSource = func(name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
+				return p.ImportDroppingRouteForProfile(s.profile, name, rawURL, data, id, interval, usage)
+			}
 		}
 		if prunedRelayNodes, err = importSource(in.Name, in.URL, data, in.ID, in.Interval, usage); err != nil {
 			var removed *managedproxy.RouteRemovedError
@@ -1072,7 +1076,7 @@ func (s *Server) retireLocalProxyCore() error {
 	if statErr != nil {
 		return nil
 	}
-	_, err := managedproxy.BoundInterface(path)
+	_, err := managedproxy.BoundInterfaceForProfile(s.profile, path)
 	if !errors.Is(err, managedproxy.ErrLocalProxyNode) {
 		return nil
 	}

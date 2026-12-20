@@ -34,24 +34,40 @@ func resolveGitWorktreeCommonRoot(dir string) string {
 	if !filepath.IsAbs(gitDir) {
 		gitDir = filepath.Clean(filepath.Join(dir, gitDir))
 	}
-	commonDir := ""
-	if commonRaw, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		rel := strings.TrimSpace(string(commonRaw))
-		if rel != "" {
-			if filepath.IsAbs(rel) {
-				commonDir = filepath.Clean(rel)
-			} else {
-				commonDir = filepath.Clean(filepath.Join(gitDir, rel))
-			}
-		}
+	commonRaw, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return ""
 	}
-	if commonDir == "" {
-		// Standard layout: <repo>/.git/worktrees/<name>
-		if filepath.Base(filepath.Dir(gitDir)) == "worktrees" {
-			commonDir = filepath.Dir(filepath.Dir(gitDir))
-		}
+	rel := strings.TrimSpace(string(commonRaw))
+	if rel == "" {
+		return ""
+	}
+	commonDir := rel
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Clean(filepath.Join(gitDir, rel))
+	} else {
+		commonDir = filepath.Clean(commonDir)
 	}
 	if commonDir == "" || filepath.Base(commonDir) != ".git" {
+		return ""
+	}
+	// Require reciprocal registration: <gitDir>/gitdir must point back to dir/.git.
+	backRaw, err := os.ReadFile(filepath.Join(gitDir, "gitdir"))
+	if err != nil {
+		return ""
+	}
+	back := strings.TrimSpace(string(backRaw))
+	if back == "" {
+		return ""
+	}
+	if !filepath.IsAbs(back) {
+		back = filepath.Clean(filepath.Join(gitDir, back))
+	} else {
+		back = filepath.Clean(back)
+	}
+	resolvedDotGit, err1 := filepath.EvalSymlinks(dotGit)
+	resolvedBack, err2 := filepath.EvalSymlinks(back)
+	if err1 != nil || err2 != nil || resolvedDotGit != resolvedBack {
 		return ""
 	}
 	return filepath.Dir(commonDir)
@@ -97,10 +113,10 @@ func projectIsolationMaskPaths(allowedHostPaths, mountedHostPaths []string) []st
 		cleanAllowed = append(cleanAllowed, ca)
 		if commonRoot := resolveGitWorktreeCommonRoot(ca); commonRoot != "" {
 			cr := filepath.Clean(commonRoot)
-			// Only include the parent git repo if it is itself an authorized/mounted share.
+			// Only include the parent git repo if it is itself an exact mounted share.
 			for _, m := range cleanMounted {
-				if pathWithinOrEqual(cr, m) {
-					cleanAllowed = append(cleanAllowed, m)
+				if m == cr {
+					cleanAllowed = append(cleanAllowed, cr)
 					break
 				}
 			}
@@ -153,9 +169,6 @@ func projectMountMaskSetup(maskGuestPaths []string) string {
 // overlays before dropping root back to the invoking guest UID via setpriv.
 // Fails closed (`set -eu`): never falls back to running unisolated.
 func wrapProjectMountNamespace(maskGuestPaths []string, command string) string {
-	if len(maskGuestPaths) == 0 {
-		return command
-	}
 	enter := "set -eu\nmount --make-rprivate /\n" +
 		projectMountMaskSetup(maskGuestPaths) +
 		`exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups /bin/bash -c '` + accountNamespaceRunPayload + `'`

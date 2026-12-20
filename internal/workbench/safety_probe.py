@@ -192,9 +192,9 @@ def browser_service_active():
             capture_output=True, text=True, timeout=3, check=False,
         )
         state = completed.stdout.strip()
-        if completed.returncode == 0 or state in ("active", "activating", "reloading"):
+        if completed.returncode == 0 or state in ("active", "activating", "reloading", "deactivating"):
             return True
-        if state in ("inactive", "failed", "deactivating", "unknown", ""):
+        if state == "inactive":
             return False
     except (OSError, subprocess.SubprocessError):
         pass

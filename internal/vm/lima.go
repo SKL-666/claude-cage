@@ -353,6 +353,9 @@ func exprs(s Settings) ([]string, error) {
 		const keepOtherRules = `map(select(.ignore != true or .guestIP != "0.0.0.0" or .guestIPMustBeZero != false or .proto != "any" or ((.guestPortRange // []) | join("-")) != "1-65535"))`
 		e = append(e, `.portForwards = ((.portForwards // []) | `+keepOtherRules+`) + [`+catchAll+`]`)
 	}
+	if s.VMType != nil && *s.VMType != "" {
+		e = append(e, fmt.Sprintf(".vmType = %q", *s.VMType))
+	}
 	if s.MountType != nil {
 		if *s.MountType == "" {
 			e = append(e, "del(.mountType)")
@@ -891,31 +894,33 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 			settings.DiskGiB = allocation.DiskGiB
 		}
 		profile := filepath.Dir(configPath)
-		if roMounts := cage.ResolveAgentKitMounts(profile); len(roMounts) > 0 {
-			existing := fromLima(inst)
-			merged := make([]Mount, 0, len(existing.Mounts)+len(roMounts))
-			for _, m := range existing.Mounts {
-				if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
-					continue
-				}
-				merged = append(merged, m)
+		existing := fromLima(inst)
+		roMounts := cage.ResolveAgentKitMounts(profile)
+		merged := make([]Mount, 0, len(existing.Mounts)+len(roMounts))
+		hadAgentKit := false
+		for _, m := range existing.Mounts {
+			if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
+				hadAgentKit = true
+				continue
 			}
-			useVirtioFS := runtime.GOOS == "darwin" && existing.VMType == limatype.VZ && cage.ProjectMountMode(profile) != ReverseSSHFS
-			for _, ro := range roMounts {
-				m := Mount{Location: ro.Location, MountPoint: ro.MountPoint, Writable: false}
-				if !useVirtioFS {
-					m.SSHFS = &SSHFS{SFTPDriver: "builtin"}
-				}
-				merged = append(merged, m)
+			merged = append(merged, m)
+		}
+		useVirtioFS := runtime.GOOS == "darwin" && existing.VMType == limatype.VZ && cage.ProjectMountMode(profile) != ReverseSSHFS
+		for _, ro := range roMounts {
+			m := Mount{Location: ro.Location, MountPoint: ro.MountPoint, Writable: false}
+			if !useVirtioFS {
+				m.SSHFS = &SSHFS{SFTPDriver: "builtin"}
 			}
+			merged = append(merged, m)
+		}
+		if len(roMounts) > 0 || hadAgentKit {
 			settings.Mounts = &merged
-			if useVirtioFS {
-				mt := VirtioFS
-				settings.MountType = &mt
-			}
-		} else if runtime.GOOS == "darwin" && inst.VMType == limatype.VZ && cage.ProjectMountMode(profile) == VirtioFS {
+		}
+		if (len(roMounts) > 0 && useVirtioFS) || (runtime.GOOS == "darwin" && existing.VMType == limatype.VZ && cage.ProjectMountMode(profile) == VirtioFS) {
 			mt := VirtioFS
+			vt := limatype.VZ
 			settings.MountType = &mt
+			settings.VMType = &vt
 		}
 	}
 	if err := l.Edit(ctx, name, settings); err != nil {

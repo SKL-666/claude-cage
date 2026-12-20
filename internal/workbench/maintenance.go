@@ -392,11 +392,15 @@ func StartGuestServices(ctx context.Context, configPath string, stdout, stderr i
 	if v := resolvedGuestTheme(profile); v != "" {
 		themePrefix = "GUEST_THEME=" + v + "\n"
 	}
+	modePrefix := ""
+	if prefs.ClaudeDefaultMode != "" {
+		modePrefix = "CLAUDE_DEFAULT_MODE=" + shellescape.Quote(prefs.ClaudeDefaultMode) + "\n"
+	}
 	cfg, err := cage.Load(configPath)
 	if err != nil {
 		return err
 	}
-	return runMaintenanceScript(ctx, configPath, cfg, "WORKBENCH_HEADLESS="+headless+"\nCAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+cfg.StartScript(), maintenanceOptions{}, stdout, stderr)
+	return runMaintenanceScript(ctx, configPath, cfg, "WORKBENCH_HEADLESS="+headless+"\nCAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+modePrefix+cfg.StartScript(), maintenanceOptions{}, stdout, stderr)
 }
 
 func RunMaintenanceScript(ctx context.Context, configPath, script string, stdout, stderr io.Writer) error {

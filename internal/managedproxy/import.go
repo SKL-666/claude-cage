@@ -53,6 +53,10 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 }
 
 func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGroup) ([]Node, []NodeIssue, error) {
+	return parseSourceNodesWithLoopbackPort(data, sourceID, relays, 0)
+}
+
+func parseSourceNodesWithLoopbackPort(data []byte, sourceID string, relays map[string]*RelayGroup, allowedLoopbackPort int) ([]Node, []NodeIssue, error) {
 	if len(data) == 0 || len(data) > MaxImport {
 		return nil, nil, errors.New("配置为空或超过 8 MiB")
 	}
@@ -109,7 +113,7 @@ func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGrou
 		name, _ := p["name"].(string)
 		counts[name]++
 	}
-	local := newLocalServers()
+	local := newLocalServersWithLoopbackPort(allowedLoopbackPort)
 	localCount := 0
 	issues := make([]NodeIssue, len(proxies))
 	names := map[string]string{}
@@ -182,7 +186,7 @@ func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGrou
 			// inactive WireGuard top-level address as well as all its peers.
 			if err := normalizeImportedEndpoints(p); err != nil {
 				issue.Reason = err.Error()
-			} else if local.containsNode(server, nodeServers(p)) {
+			} else if local.containsNodeConfig(p, server, nodeServers(p)) {
 				localCount++
 				issue.Reason = ErrLocalProxyNode.Error()
 			} else if err := input.Hosts.apply(p); err != nil {

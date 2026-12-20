@@ -35,23 +35,37 @@ func newLocalServersWithLoopbackPort(allowedLoopbackPort int) localServers {
 	}
 }
 
-func isExplicitLoopbackUpstreamNode(top string, servers []string, port, allowedPort int) bool {
-	if allowedPort <= 0 || port != allowedPort {
+func isExplicitLoopbackUpstreamNode(config map[string]any, allowedPort int) bool {
+	if allowedPort <= 0 || config == nil {
 		return false
 	}
-	check := func(s string) bool {
-		return strings.TrimSpace(s) == "127.0.0.1"
-	}
-	if top != "" && !check(top) {
+	// Reject port ranges (e.g. Hysteria2 port hopping) so a single-port grant
+	// can never authorize multiple local ports.
+	if ports, ok := endpointOption(config, "ports").(string); ok && strings.TrimSpace(ports) != "" {
 		return false
 	}
-	if len(servers) == 0 {
-		return check(top)
+	endpoints := dialEndpoints(config)
+	if len(endpoints) == 0 {
+		return false
 	}
-	for _, s := range servers {
-		if !check(s) {
+	for _, ep := range endpoints {
+		host, _ := endpointOption(ep, "server").(string)
+		if strings.TrimSpace(host) != "127.0.0.1" {
 			return false
 		}
+		if nodePortFromConfig(ep) != allowedPort {
+			return false
+		}
+		if ports, ok := endpointOption(ep, "ports").(string); ok && strings.TrimSpace(ports) != "" {
+			return false
+		}
+	}
+	// Also verify declared top-level server/port when peers override it.
+	if top, _ := endpointOption(config, "server").(string); strings.TrimSpace(top) != "" && strings.TrimSpace(top) != "127.0.0.1" {
+		return false
+	}
+	if topPort := nodePortFromConfig(config); topPort != 0 && topPort != allowedPort {
+		return false
 	}
 	return true
 }
@@ -126,14 +140,14 @@ func legacyIPv4(host string) netip.Addr {
 
 // Enforce the local-address restriction on every declared server, even
 // the inactive top-level address of a WireGuard node with peers.
-func (local *localServers) containsNode(top string, servers []string) bool {
-	return local.containsNodeWithPort(top, servers, 0)
-}
-
-func (local *localServers) containsNodeWithPort(top string, servers []string, port int) bool {
-	if isExplicitLoopbackUpstreamNode(top, servers, port, local.allowedLoopbackPort) {
+func (local *localServers) containsNodeConfig(config map[string]any, top string, servers []string) bool {
+	if isExplicitLoopbackUpstreamNode(config, local.allowedLoopbackPort) {
 		return false
 	}
+	return local.containsNode(top, servers)
+}
+
+func (local *localServers) containsNode(top string, servers []string) bool {
 	if local.contains(top) {
 		return true
 	}
@@ -164,7 +178,7 @@ func (s Store) blockedNodesWithLoopbackPort(allowedLoopbackPort int) map[string]
 		}
 		for _, n := range src.Nodes {
 			top, _ := n.Config["server"].(string)
-			if local.containsNodeWithPort(top, nodeServers(n.Config), nodePortFromConfig(n.Config)) {
+			if local.containsNodeConfig(n.Config, top, nodeServers(n.Config)) {
 				blocked[n.ID] = ErrLocalProxyNode.Error()
 				queue = append(queue, n.ID)
 			}

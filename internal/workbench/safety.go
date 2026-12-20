@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -38,8 +39,9 @@ type safetyState struct {
 	interruption       *networkInterruption
 	pauseVersion       uint64
 	monitorError       string
-	lastWakeAt         time.Time
-	lastVerifiedRunID  string
+	lastWakeAt            time.Time
+	lastFullSafetyCheckAt time.Time
+	lastVerifiedRunID     string
 	lastVerifiedConfig string
 	lastVerifiedNIC    string
 	lastVerifiedExitIP string
@@ -936,7 +938,7 @@ func (s *Server) inspectVMLayout() (bool, bool) {
 	for _, ro := range cage.ResolveAgentKitMounts(s.profile) {
 		allowedRO[ro.MountPoint] = ro.Location
 	}
-	isVirtioFS := spec.MountType == "virtiofs" && spec.VMType == "vz"
+	isVirtioFS := spec.MountType == "virtiofs" && (spec.VMType == "vz" || (spec.VMType == "" && runtime.GOOS == "darwin"))
 	isReverseSSHFS := spec.MountType == "reverse-sshfs"
 	shares := (isReverseSSHFS || isVirtioFS) && len(spec.Mounts) >= 1
 	workspaceFound := false
@@ -1272,7 +1274,9 @@ func (s *Server) runSafetyCheck() (returned error) {
 		return cage.ErrObservationSuperseded
 	}
 	if boundaryErr == nil {
-		if guestSettingsMatch(boundary, cfg) {
+		if envIssue := guestEnvironmentBoundaryIssue(boundary); envIssue != "" {
+			set("guest_settings", cage.CheckFailed, envIssue, "确认客机不存在 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY 等代理环境变量，且解析器仅指向受控地址")
+		} else if guestSettingsMatch(boundary, cfg) {
 			set("guest_settings", cage.CheckPassed, "客机进程与系统的时区和语言读回结果符合已应用配置；配置的语言环境已在客机中生成并可加载；进程与系统时区文件的实际 UTC 偏移均符合已应用时区", "")
 		} else {
 			evidence := "系统读回结果与已应用配置不一致"
@@ -1483,7 +1487,9 @@ func (s *Server) runSafetyCheck() (returned error) {
 	savedReport := report
 	savedReport.Checks = append([]cage.SafetyCheck(nil), report.Checks...)
 	s.mu.Lock()
-	s.safety.VerifiedAt = time.Now()
+	nowVerified := time.Now()
+	s.safety.VerifiedAt = nowVerified
+	s.safety.lastFullSafetyCheckAt = nowVerified
 	s.safety.lastVerifiedRunID = state.RunID
 	s.safety.lastVerifiedConfig = cfg.Fingerprint()
 	s.safety.lastVerifiedNIC = boundNIC
@@ -1526,12 +1532,16 @@ func (s *Server) tryFastWakeSafetyCheck(expected networkRecovery) (bool, error) 
 	prevNIC := s.safety.lastVerifiedNIC
 	prevExitIP := s.safety.lastVerifiedExitIP
 	prevReport := s.safety.lastVerifiedReport
+	lastFullAt := s.safety.lastFullSafetyCheckAt
 	s.mu.Unlock()
 	if paused {
 		return false, context.Canceled
 	}
 	if prevRunID == "" || prevRunID != expected.RunID || prevConfig != cfg.Fingerprint() || prevExitIP == "" || prevReport == nil {
 		return false, errors.New("no matching prior verified baseline")
+	}
+	if lastFullAt.IsZero() || time.Since(lastFullAt) >= cage.SafetyReportLifetime {
+		return false, errors.New("prior full safety check expired; full check required")
 	}
 	// Require a previously passed fail-closed verification for this exact RunID and config.
 	if err := prevReport.Authorizes(prevRunID, prevConfig, time.Now()); err != nil {
@@ -1620,19 +1630,23 @@ func (s *Server) tryFastWakeSafetyCheck(expected networkRecovery) (bool, error) 
 			continue
 		}
 		updated := check
-		updated.CheckedAt = now
 		switch check.ID {
 		case "guest_settings":
+			updated.CheckedAt = now
 			updated.Evidence = "唤醒快速续期：客机时区、语言、零代理环境变量与解析器边界均符合已应用配置"
 		case "browser_settings":
+			updated.CheckedAt = now
 			if !browserActive {
 				updated.Evidence = "无头模式唤醒快速续期：客机浏览器服务未运行，已跳过浏览器探针"
 			}
 		case "proxy_transport":
+			updated.CheckedAt = now
 			updated.Evidence = "唤醒快速续期：终端固定检测通道已确认代理出口与休眠前一致"
 		case "dns_transport":
+			updated.CheckedAt = now
 			updated.Evidence = "唤醒快速续期：固定 DoH 代理通道与客机解析器边界验证通过"
 		case "exit_consistency":
+			updated.CheckedAt = now
 			updated.Evidence = "唤醒快速续期：配置指纹、物理网卡与实时出口 IP 均未变化且符合出口策略"
 		case "fail_closed":
 			updated.Evidence = "唤醒快速续期：同运行实例配置与物理网卡未变，沿用本次启动已验证的故障关闭基线（免注入演练）"

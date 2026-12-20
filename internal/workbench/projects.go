@@ -140,14 +140,34 @@ type projectShare struct {
 	once      sync.Once
 	detach    func()
 	stderr    *fileControlStderr
+	watchMu   sync.Mutex
+	stopped   bool
 	watcher   *projectFileWatcher
 	virtiofs  bool
 }
 
+func (p *projectShare) attachWatcher(w *projectFileWatcher) {
+	p.watchMu.Lock()
+	if p.stopped {
+		p.watchMu.Unlock()
+		if w != nil {
+			w.close()
+		}
+		return
+	}
+	p.watcher = w
+	p.watchMu.Unlock()
+}
+
 func (p *projectShare) stop() {
 	p.once.Do(func() {
-		if p.watcher != nil {
-			p.watcher.close()
+		p.watchMu.Lock()
+		p.stopped = true
+		w := p.watcher
+		p.watcher = nil
+		p.watchMu.Unlock()
+		if w != nil {
+			w.close()
 		}
 		if p.cmd != nil && p.cmd.Process != nil {
 			_ = p.cmd.Process.Kill()
@@ -305,7 +325,7 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 		// with 100ms debounce and invalidate guest dentries via guestSession so
 		// host changes become visible in <300ms while keeping unified dependency trees.
 		if watcher, watchErr := startProjectFileWatcher(path, projectWatchDebounce, s.invalidateGuestProjectCache); watchErr == nil {
-			share.watcher = watcher
+			share.attachWatcher(watcher)
 		}
 	}
 	s.mu.Lock()

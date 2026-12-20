@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"al.essio.dev/pkg/shellescape"
+
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
@@ -205,13 +207,19 @@ func (s *Server) attach() error {
 		return err
 	}
 	s.closeIdleBrowserConnections()
-	if _, err = s.guestAPI(ctx, credentials.Token, "GET", "/health", nil); err != nil {
-		return browserControlError{err}
-	}
 	s.mu.Lock()
 	home := browserHomeURL(s.preferences)
+	enableBrowser := s.preferences.EnableGuestBrowser
 	s.mu.Unlock()
-	if err = s.setBrowserHome(ctx, credentials.Token, home); err != nil {
+	if _, err = s.guestAPI(ctx, credentials.Token, "GET", "/health", nil); err != nil {
+		if enableBrowser {
+			return browserControlError{err}
+		}
+		out, sshErr := s.guest(ctx, "systemctl is-active browser-session.service || true")
+		if sshErr != nil || strings.TrimSpace(string(out)) != "inactive" {
+			return browserControlError{err}
+		}
+	} else if err = s.setBrowserHome(ctx, credentials.Token, home); err != nil {
 		return err
 	}
 	if containerenv.Configured(s.profile) {
@@ -249,6 +257,17 @@ func (s *Server) checkEnvironmentHealth(token string) error {
 	retryCtx, retryCancel := s.controlContext()
 	defer retryCancel()
 	_, err = s.guestAPI(retryCtx, token, "GET", "/health", nil)
+	if err == nil {
+		return nil
+	}
+	s.mu.Lock()
+	enableBrowser := s.preferences.EnableGuestBrowser
+	s.mu.Unlock()
+	if !enableBrowser {
+		if _, sshErr := s.guest(retryCtx, "true"); sshErr == nil {
+			return nil
+		}
+	}
 	return err
 }
 
@@ -961,7 +980,19 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	s.mu.Lock()
 	s.preferences = v.Preferences
 	token, ready := s.credentials.Token, s.ready
+	var cancelClipboard context.CancelFunc
+	if oldPrefs.EnableSharedClipboard && !v.Preferences.EnableSharedClipboard && s.clipboardCancel != nil {
+		cancelClipboard = s.clipboardCancel
+	}
 	s.mu.Unlock()
+	if cancelClipboard != nil {
+		cancelClipboard()
+	}
+	if !changed && ready && oldPrefs.ClaudeDefaultMode != v.Preferences.ClaudeDefaultMode && v.Preferences.ClaudeDefaultMode != "" {
+		ctx, cancel := s.controlContext()
+		_, _ = s.guest(ctx, "if [ -x /usr/local/libexec/set-claude-mode ]; then sudo -n /usr/local/libexec/set-claude-mode "+shellescape.Quote(v.Preferences.ClaudeDefaultMode)+"; fi")
+		cancel()
+	}
 	s.jobs.execution().settingsSaved()
 	if changed && wasReady {
 		s.setMessage("正在重新连接客机…")
@@ -1059,14 +1090,21 @@ func runMonitorRoundsWithEvents(ctx context.Context, wake <-chan struct{}, route
 			timer.Stop()
 		case <-routeChanges:
 			timer.Stop()
-			// Coalesce bursty Wi-Fi / 5G hotspot address+route kernel events.
+			// Coalesce bursty Wi-Fi / 5G hotspot address+route kernel events,
+			// but enforce a hard deadline so noisy route traffic cannot starve
+			// periodic health checks, rebinding, or recovery.
 			if routeDebounce > 0 {
+				deadline := time.NewTimer(monitorRoundInterval)
 				debounce := time.NewTimer(routeDebounce)
 				for {
 					select {
 					case <-ctx.Done():
 						debounce.Stop()
+						deadline.Stop()
 						return
+					case <-deadline.C:
+						debounce.Stop()
+						goto nextRound
 					case <-routeChanges:
 						if !debounce.Stop() {
 							select {
@@ -1076,6 +1114,7 @@ func runMonitorRoundsWithEvents(ctx context.Context, wake <-chan struct{}, route
 						}
 						debounce.Reset(routeDebounce)
 					case <-debounce.C:
+						deadline.Stop()
 						goto nextRound
 					}
 				}
