@@ -1030,7 +1030,9 @@ func (s *Server) monitorNetworkTick(observed proxyInterfaceObservation, timing *
 }
 
 func (s *Server) monitorNetwork(ctx context.Context) {
-	runMonitorRounds(ctx, func(skipped *int) { s.runNetworkMonitorTick(ctx, skipped) })
+	routeChanges, unsubscribe := managedproxy.SubscribeRouteChanges()
+	defer unsubscribe()
+	runMonitorRoundsWithEvents(ctx, s.wakeSignal(), routeChanges, 150*time.Millisecond, func(skipped *int) { s.runNetworkMonitorTick(ctx, skipped) })
 }
 
 const monitorRoundInterval = 5 * time.Second
@@ -1039,6 +1041,10 @@ const monitorRoundInterval = 5 * time.Second
 // monitorRoundInterval after each round completes before starting the next.
 // Used by both the environment and network monitors.
 func runMonitorRounds(ctx context.Context, tick func(*int)) {
+	runMonitorRoundsWithEvents(ctx, nil, nil, 0, tick)
+}
+
+func runMonitorRoundsWithEvents(ctx context.Context, wake <-chan struct{}, routeChanges <-chan struct{}, routeDebounce time.Duration, tick func(*int)) {
 	skipped := 0
 	for ctx.Err() == nil {
 		tick(&skipped)
@@ -1049,8 +1055,34 @@ func runMonitorRounds(ctx context.Context, tick func(*int)) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-wake:
+			timer.Stop()
+		case <-routeChanges:
+			timer.Stop()
+			// Coalesce bursty Wi-Fi / 5G hotspot address+route kernel events.
+			if routeDebounce > 0 {
+				debounce := time.NewTimer(routeDebounce)
+				for {
+					select {
+					case <-ctx.Done():
+						debounce.Stop()
+						return
+					case <-routeChanges:
+						if !debounce.Stop() {
+							select {
+							case <-debounce.C:
+							default:
+							}
+						}
+						debounce.Reset(routeDebounce)
+					case <-debounce.C:
+						goto nextRound
+					}
+				}
+			}
 		case <-timer.C:
 		}
+	nextRound:
 	}
 }
 

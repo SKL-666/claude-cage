@@ -444,6 +444,16 @@ func (s Store) Route() ([]string, error) {
 	return s.route(s.BlockedNodes())
 }
 
+// RouteForProfile evaluates the route while honoring any explicit profile-level
+// local_upstream_proxy loopback port exemption in workbench.json (off by default).
+func (s Store) RouteForProfile(profile string) ([]string, error) {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return nil, err
+	}
+	return s.route(s.blockedNodesWithLoopbackPort(allowedPort))
+}
+
 func (s Store) route(blocked map[string]string) ([]string, error) {
 	if len(s.RouteHops) == 0 {
 		return s.routeLegacy(blocked)
@@ -519,11 +529,19 @@ func (s Store) ForNodeValidation(id string) Store {
 }
 
 func (s Store) Runtime(profile string) ([]byte, error) {
-	return s.runtimeWithSocket(Socket(profile))
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return nil, err
+	}
+	return s.runtimeWithSocketAndLoopback(Socket(profile), allowedPort)
 }
 
 func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
-	blocked := s.BlockedNodes()
+	return s.runtimeWithSocketAndLoopback(socketPath, 0)
+}
+
+func (s Store) runtimeWithSocketAndLoopback(socketPath string, allowedLoopbackPort int) ([]byte, error) {
+	blocked := s.blockedNodesWithLoopbackPort(allowedLoopbackPort)
 	hops, err := s.resolveRoute(blocked, 1)
 	if err != nil {
 		return nil, err

@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/keepawake"
 )
 
 var errTerminalInputFull = errors.New("terminal input queue is full")
@@ -58,6 +60,7 @@ type terminalSession struct {
 	loginNotice           string
 	loginPending          bool // a Code login may still launch its replacement
 	dismissed             bool
+	lastActivity          atomic.Int64
 	exitOK                bool
 	exitCode              int
 	normalExit            bool
@@ -292,6 +295,7 @@ func (t *terminalSession) writeInput() {
 				t.stopPTY()
 				return
 			}
+			t.lastActivity.Store(time.Now().UnixNano())
 		}
 	}
 }
@@ -472,9 +476,11 @@ func (t *terminalSession) read() loginFailure {
 	for {
 		n, err := t.file.Read(buffer)
 		if n > 0 {
+			now := time.Now()
+			t.lastActivity.Store(now.UnixNano())
 			t.mu.Lock()
 			if t.programStatus.id != "" {
-				t.programStatus.observe(buffer[:n], time.Now())
+				t.programStatus.observe(buffer[:n], now)
 			}
 			if t.kind != "claude-login" {
 				t.recordOutputLocked(buffer[:n])
@@ -488,4 +494,34 @@ func (t *terminalSession) read() loginFailure {
 			return failure
 		}
 	}
+}
+
+// recentActivityTasks reports live workbench terminal sessions that produced or
+// received I/O within idleWindow, keeping macOS awake during active headless CLI
+// output while releasing automatically after idleWindow.
+func (m *terminalManager) recentActivityTasks(now time.Time, idleWindow time.Duration) []keepawake.Task {
+	m.mu.Lock()
+	sessions := make([]*terminalSession, 0, len(m.sessions))
+	for _, session := range m.sessions {
+		sessions = append(sessions, session)
+	}
+	m.mu.Unlock()
+	var tasks []keepawake.Task
+	for _, session := range sessions {
+		session.mu.Lock()
+		running := !session.endedLocked() && session.id != ""
+		id := session.id
+		session.mu.Unlock()
+		if !running {
+			continue
+		}
+		ns := session.lastActivity.Load()
+		if ns <= 0 {
+			continue
+		}
+		if now.Sub(time.Unix(0, ns)) < idleWindow {
+			tasks = append(tasks, keepawake.Task{ID: awakeTaskID("terminal-io", id), State: "running"})
+		}
+	}
+	return tasks
 }

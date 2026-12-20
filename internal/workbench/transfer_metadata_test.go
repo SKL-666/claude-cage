@@ -163,6 +163,7 @@ func TestTransferConsentSettings(t *testing.T) {
 func TestClipboardRejectsRawArchive(t *testing.T) {
 	s := testServer(t)
 	s.ready = true
+	s.preferences.EnableSharedClipboard = true
 	if err := os.MkdirAll(s.instanceDir(), 0700); err != nil {
 		t.Fatal(err)
 	}

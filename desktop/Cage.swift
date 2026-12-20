@@ -199,7 +199,18 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         if notificationsAvailable {
             UNUserNotificationCenter.current().delegate = self
         }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemWillSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         bootstrap()
+    }
+    @objc private func systemWillSleep(_ notification: Notification) {
+        CageDiagnostics.record("System will sleep")
+    }
+    @objc private func systemDidWake(_ notification: Notification) {
+        CageDiagnostics.record("System woke from sleep; triggering fast network recovery")
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("fetch('/api/system/wake',{method:'POST',credentials:'same-origin'}).catch(()=>{})", completionHandler: nil)
+        }
     }
     private func makeMenus() {
         let main = NSMenu()

@@ -355,6 +355,32 @@ cage_install_tool_package() {
       wanted="$(npm view --registry=https://registry.npmjs.org @anthropic-ai/claude-code@latest version --json </dev/null | jq -er 'select(type == "string") | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')"
       if command -v claude >/dev/null; then current="$(DISABLE_AUTOUPDATER=1 claude --version | cage_tool_version)" || current=''; fi
       ;;
+    codex)
+      export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
+      npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @openai/codex </dev/null
+      "$HOME/.local/bin/codex" --version || true
+      exit 0
+      ;;
+    claudecodeui)
+      export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
+      npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @cloudcli-ai/cloudcli </dev/null
+      exit 0
+      ;;
+    agy)
+      export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
+      if [ -n "${AGY_INSTALL_CMD:-}" ]; then
+        sh -ec "$AGY_INSTALL_CMD" </dev/null
+      elif [ -n "${AGY_NPM_PACKAGE:-}" ]; then
+        npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global "$AGY_NPM_PACKAGE" </dev/null
+      else
+        npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global @antigravity/cli </dev/null
+      fi
+      exit 0
+      ;;
+    chrome)
+      /usr/local/libexec/install-chrome
+      exit 0
+      ;;
     *) echo 'Unknown Cage tool.' >&2; exit 2 ;;
   esac
   if [ -n "$current" ] && dpkg --compare-versions "${current#v}" ge "$wanted"; then

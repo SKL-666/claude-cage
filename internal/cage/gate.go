@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -55,6 +56,7 @@ type GateStatus struct {
 	Reason                string        `json:"reason,omitempty"`
 	Counters              GateCounters  `json:"counters"`
 	Connections           int           `json:"connections"`
+	LastActivity          time.Time     `json:"last_activity,omitzero"`
 	Report                *SafetyReport `json:"report,omitempty"`
 }
 
@@ -74,6 +76,11 @@ type EgressGate struct {
 	timer                             *time.Timer
 	connections                       map[*gateConn]struct{}
 	probeRequests                     int
+	lastActivity                      atomic.Int64
+}
+
+func (g *EgressGate) recordActivity() {
+	g.lastActivity.Store(time.Now().UnixNano())
 }
 
 func NewEgressGate(cfg Config) (*EgressGate, error) {
@@ -158,6 +165,9 @@ func (g *EgressGate) Status() GateStatus {
 		!g.raw.Allows("tcp", netip.MustParseAddrPort("[2606:4700:4700::1111]:443")) &&
 		!g.raw.Allows("tcp", netip.MustParseAddrPort("127.0.0.1:17777"))
 	s.Connections = len(g.connections)
+	if ns := g.lastActivity.Load(); ns > 0 {
+		s.LastActivity = time.Unix(0, ns)
+	}
 	if s.Report != nil {
 		r := *s.Report
 		r.Checks = append([]SafetyCheck(nil), r.Checks...)
@@ -396,6 +406,7 @@ func (g *EgressGate) trackWithAccount(c net.Conn, epoch uint64, account *account
 	}
 	g.connections[wrapped] = struct{}{}
 	g.mu.Unlock()
+	g.recordActivity()
 	return wrapped, nil
 }
 
@@ -449,6 +460,9 @@ func (g *EgressGate) ExchangeDNS(ctx context.Context, query *dns.Msg) (*dns.Msg,
 	g.mu.Unlock()
 	if !valid {
 		return nil, ErrGateClosed
+	}
+	if err == nil {
+		g.recordActivity()
 	}
 	return r, err
 }
@@ -539,9 +553,12 @@ func (c *gateConn) Read(b []byte) (int, error) {
 		return 0, ErrGateClosed
 	}
 	n, err := c.Conn.Read(b)
-	if n > 0 && !c.valid() {
-		_ = c.Close()
-		return 0, ErrGateClosed
+	if n > 0 {
+		if !c.valid() {
+			_ = c.Close()
+			return 0, ErrGateClosed
+		}
+		c.gate.recordActivity()
 	}
 	return n, err
 }
@@ -552,6 +569,9 @@ func (c *gateConn) Write(b []byte) (int, error) {
 		return 0, ErrGateClosed
 	}
 	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.gate.recordActivity()
+	}
 	if err != nil && !c.valid() {
 		_ = c.Close()
 		return n, ErrGateClosed

@@ -195,6 +195,84 @@ Description=Browser web viewer listener
 [Socket]
 ListenStream=127.0.0.1:16080
 UNIT
+sudo tee /usr/local/libexec/web-workbench-start >/dev/null <<'SCRIPT'
+#!/bin/sh
+set -eu
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY FTP_PROXY NO_PROXY http_proxy https_proxy all_proxy ftp_proxy no_proxy
+unset DISABLE_AUTH SKIP_AUTH NO_AUTH CLAUDE_CODE_UI_DISABLE_AUTH
+export HOST=127.0.0.1
+export PORT=3001
+export SERVER_PORT=3001
+export CLAUDE_CODE_UI_HOST=127.0.0.1
+export CLAUDE_CODE_UI_PORT=3001
+data_dir="${HOME}/.local/share/web-workbench"
+mkdir -p -m 0700 "$data_dir"
+export DATABASE_PATH="${data_dir}/auth.db"
+export AUTH_DB_PATH="${data_dir}/auth.db"
+bin=""
+for candidate in "${HOME}/.local/bin/cloudcli" "/usr/local/bin/cloudcli" "${HOME}/.local/bin/claude-code-ui" "/usr/local/bin/claude-code-ui"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+if [ -z "$bin" ]; then
+  if command -v cloudcli >/dev/null 2>&1; then
+    bin=$(command -v cloudcli)
+  elif command -v claude-code-ui >/dev/null 2>&1; then
+    bin=$(command -v claude-code-ui)
+  fi
+fi
+if [ -z "$bin" ]; then
+  echo "web-workbench binary (cloudcli) is not installed; install @cloudcli-ai/cloudcli first." >&2
+  exit 127
+fi
+exec "$bin" --host 127.0.0.1 --port 3001
+SCRIPT
+sudo chmod 0755 /usr/local/libexec/web-workbench-start
+sudo tee /etc/systemd/system/web-workbench.service >/dev/null <<'UNIT'
+[Unit]
+Description=Local headless web workbench
+[Service]
+User=cage
+WorkingDirectory=/home/cage
+Environment=HOME=/home/cage
+Environment=HOST=127.0.0.1
+Environment=PORT=3001
+Environment=SERVER_PORT=3001
+Environment=DATABASE_PATH=/home/cage/.local/share/web-workbench/auth.db
+EnvironmentFile=/etc/workbench/environment
+ExecStart=/usr/local/libexec/service-log /usr/local/libexec/web-workbench-start
+NoNewPrivileges=true
+LogNamespace=services
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UNIT
+sudo tee /usr/local/libexec/browser-stack >/dev/null <<'SCRIPT'
+#!/bin/sh
+set -eu
+action="${1:-status}"
+case "$action" in
+  start)
+    sudo systemctl reset-failed browser-display browser-window-manager browser-session browser-web-viewer display-governor 2>/dev/null || true
+    sudo systemctl start browser-web-viewer.socket
+    sudo systemctl restart browser-display browser-window-manager browser-session
+    exec sudo python3 /usr/local/lib/wait-services.py
+    ;;
+  stop)
+    sudo systemctl stop browser-session browser-window-manager browser-display browser-web-viewer.socket browser-web-viewer.service 2>/dev/null || true
+    ;;
+  status)
+    systemctl is-active browser-session.service
+    ;;
+  *)
+    echo "usage: browser-stack start|stop|status" >&2
+    exit 2
+    ;;
+esac
+SCRIPT
+sudo chmod 0755 /usr/local/libexec/browser-stack
 sudo systemctl daemon-reload
 
 if ! grep -q 'WORKBENCH_TERMINAL_PROMPT' /home/cage/.bashrc; then

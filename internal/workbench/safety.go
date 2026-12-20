@@ -35,14 +35,20 @@ import (
 var guestSafetyProbe string
 
 type safetyState struct {
-	interruption *networkInterruption
-	pauseVersion uint64
-	monitorError string
-	Gate         *cage.GateStatus   `json:"gate,omitempty"`
-	Report       *cage.SafetyReport `json:"report,omitempty"`
-	Error        string             `json:"error,omitempty"`
-	ExitIP       string             `json:"exit_ip,omitempty"`
-	VerifiedAt   time.Time          `json:"verified_at,omitempty"`
+	interruption       *networkInterruption
+	pauseVersion       uint64
+	monitorError       string
+	lastWakeAt         time.Time
+	lastVerifiedRunID  string
+	lastVerifiedConfig string
+	lastVerifiedNIC    string
+	lastVerifiedExitIP string
+	lastVerifiedReport *cage.SafetyReport
+	Gate               *cage.GateStatus   `json:"gate,omitempty"`
+	Report             *cage.SafetyReport `json:"report,omitempty"`
+	Error              string             `json:"error,omitempty"`
+	ExitIP             string             `json:"exit_ip,omitempty"`
+	VerifiedAt         time.Time          `json:"verified_at,omitempty"`
 }
 
 type networkObservation struct {
@@ -87,6 +93,8 @@ type guestObservation struct {
 	DoTConnected           *bool               `json:"dot_connected,omitempty"`
 	Resolvers              resolverObservation `json:"resolvers,omitempty"`
 	IPv6GlobalAddresses    *int                `json:"ipv6_global_addresses,omitempty"`
+	BrowserServiceActive   *bool               `json:"browser_service_active,omitempty"`
+	ProxyEnvPresent        []string            `json:"proxy_env_present,omitempty"`
 }
 type resolverObservation struct {
 	Count    *int  `json:"count"`
@@ -909,6 +917,7 @@ func (s *Server) inspectVMLayout() (bool, bool) {
 		return false, false
 	}
 	var spec struct {
+		VMType string `yaml:"vmType"`
 		Mounts []struct {
 			Location   string `yaml:"location"`
 			MountPoint string `yaml:"mountPoint"`
@@ -923,10 +932,35 @@ func (s *Server) inspectVMLayout() (bool, bool) {
 	if yaml.Unmarshal(data, &spec) != nil {
 		return false, false
 	}
-	shares := len(spec.Mounts) == 1 && spec.MountType == "reverse-sshfs"
+	allowedRO := map[string]string{}
+	for _, ro := range cage.ResolveAgentKitMounts(s.profile) {
+		allowedRO[ro.MountPoint] = ro.Location
+	}
+	isVirtioFS := spec.MountType == "virtiofs" && spec.VMType == "vz"
+	isReverseSSHFS := spec.MountType == "reverse-sshfs"
+	shares := (isReverseSSHFS || isVirtioFS) && len(spec.Mounts) >= 1
+	workspaceFound := false
 	if shares {
-		m := spec.Mounts[0]
-		shares = paths.Equal(paths.Host(m.Location), paths.Host(workspace)) && m.MountPoint == guestPath(workspace) && m.Writable && m.SSHFS.Driver == "builtin"
+		for _, m := range spec.Mounts {
+			if paths.Equal(paths.Host(m.Location), paths.Host(workspace)) && m.MountPoint == guestPath(workspace) && m.Writable {
+				if isReverseSSHFS && m.SSHFS.Driver != "builtin" {
+					shares = false
+					break
+				}
+				workspaceFound = true
+				continue
+			}
+			if roLoc, ok := allowedRO[m.MountPoint]; ok && !m.Writable && paths.Equal(paths.Host(m.Location), paths.Host(roLoc)) {
+				if isReverseSSHFS && m.SSHFS.Driver != "builtin" {
+					shares = false
+					break
+				}
+				continue
+			}
+			shares = false
+			break
+		}
+		shares = shares && workspaceFound
 	}
 	return shares, len(spec.Networks) == 0
 }
@@ -1332,18 +1366,25 @@ func (s *Server) runSafetyCheck() (returned error) {
 		}
 		set("dns_transport", result, evidence, "检查 DNS 配置、代理连通性与环境组件")
 	}
-	s.setMessage("正在读取隔离浏览器的实际配置…")
-	browser, browserErr := s.browserExitObservation(ctx, cfg)
-	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=browser error=%v observation=%+v", browserErr, browser))
-	if browserErr == nil {
-		if browserSettingsMismatch(browser, cfg) == "" {
-			set("browser_settings", cage.CheckPassed, "浏览器诊断页面读到客机平台；实际时区与首选语言符合已应用配置", "")
+	browserActive := browserProbeRequired(boundary)
+	var browser browserObservation
+	var browserErr error
+	if browserActive {
+		s.setMessage("正在读取隔离浏览器的实际配置…")
+		browser, browserErr = s.browserExitObservation(ctx, cfg)
+		_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=browser error=%v observation=%+v", browserErr, browser))
+		if browserErr == nil {
+			if browserSettingsMismatch(browser, cfg) == "" {
+				set("browser_settings", cage.CheckPassed, "浏览器诊断页面读到客机平台；实际时区与首选语言符合已应用配置", "")
+			} else {
+				set("browser_settings", cage.CheckFailed, browserSettingsMismatch(browser, cfg), "更新环境组件以补齐浏览器语言包并应用已保存设置；仍失败时查看各字段的期望值与实际值")
+			}
 		} else {
-			set("browser_settings", cage.CheckFailed, browserSettingsMismatch(browser, cfg), "更新环境组件以补齐浏览器语言包并应用已保存设置；仍失败时查看各字段的期望值与实际值")
+			remedy := "停止并重启环境以加载最新浏览器组件，再重新检测"
+			set("browser_settings", cage.CheckUnknown, browserErr.Error(), remedy)
 		}
 	} else {
-		remedy := "停止并重启环境以加载最新浏览器组件，再重新检测"
-		set("browser_settings", cage.CheckUnknown, browserErr.Error(), remedy)
+		set("browser_settings", cage.CheckPassed, "无头模式运行：客机显示与浏览器服务未启动，已跳过浏览器探针（其余网络与环境边界校验正常执行）", "")
 	}
 	s.setMessage("正在演练代理失败；现有代理进程保持运行…")
 	faultStart, err := client.SetObservedFault(ctx, owned, true)
@@ -1352,16 +1393,28 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	owned = faultStart
 	fault, faultErr := s.guestObservation(ctx, map[string]any{"stage": "network"})
-	faultBrowser, faultBrowserErr := s.browserObservation(ctx, cfg, true)
+	var faultBrowser browserObservation
+	var faultBrowserErr error
+	if browserActive {
+		faultBrowser, faultBrowserErr = s.browserObservation(ctx, cfg, true)
+	}
 	faultEnd, err := client.Status(ctx)
-	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=fault terminal_error=%v browser_error=%v status_error=%v terminal=%+v browser=%+v counters_before=%+v counters_after=%+v", faultErr, faultBrowserErr, err, fault, faultBrowser, faultStart.Counters, faultEnd.Counters))
+	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=fault browser_active=%t terminal_error=%v browser_error=%v status_error=%v terminal=%+v browser=%+v counters_before=%+v counters_after=%+v", browserActive, faultErr, faultBrowserErr, err, fault, faultBrowser, faultStart.Counters, faultEnd.Counters))
 	if err != nil {
 		return err
 	}
-	if faultErr == nil && faultBrowserErr == nil && fault.Egress.Status == 503 && fault.DNS.Status == 503 && faultBrowser.Network.Status == 503 && faultEnd.Counters.FaultTCP >= faultStart.Counters.FaultTCP+2 && faultEnd.Counters.FaultDNS > faultStart.Counters.FaultDNS {
-		set("fail_closed", cage.CheckPassed, "在检测专用连接中注入代理不可用：终端、浏览器和 DNS 均失败，未改为直连；未停止用户的代理进程", "")
+	if browserActive {
+		if faultErr == nil && faultBrowserErr == nil && fault.Egress.Status == 503 && fault.DNS.Status == 503 && faultBrowser.Network.Status == 503 && faultEnd.Counters.FaultTCP >= faultStart.Counters.FaultTCP+2 && faultEnd.Counters.FaultDNS > faultStart.Counters.FaultDNS {
+			set("fail_closed", cage.CheckPassed, "在检测专用连接中注入代理不可用：终端、浏览器和 DNS 均失败，未改为直连；未停止用户的代理进程", "")
+		} else {
+			set("fail_closed", cage.CheckUnknown, "故障演练缺少终端、浏览器或 DNS 的失败记录", "修复检测通道或浏览器组件后重试；未知不等于已验证安全")
+		}
 	} else {
-		set("fail_closed", cage.CheckUnknown, "故障演练缺少终端、浏览器或 DNS 的失败记录", "修复检测通道或浏览器组件后重试；未知不等于已验证安全")
+		if faultErr == nil && fault.Egress.Status == 503 && fault.DNS.Status == 503 && faultEnd.Counters.FaultTCP >= faultStart.Counters.FaultTCP+1 && faultEnd.Counters.FaultDNS > faultStart.Counters.FaultDNS {
+			set("fail_closed", cage.CheckPassed, "在检测专用连接中注入代理不可用（无头模式）：终端和 DNS 均失败，未改为直连；未停止用户的代理进程", "")
+		} else {
+			set("fail_closed", cage.CheckUnknown, "故障演练缺少终端或 DNS 的失败记录", "修复检测通道后重试；未知不等于已验证安全")
+		}
 	}
 	normal, err := client.SetObservedFault(ctx, owned, false)
 	if err != nil {
@@ -1369,13 +1422,24 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	owned = normal
 	s.setMessage("正在核对静态 IP 或动态地区范围…")
-	hostIP, hostErr := cage.ProbeExitIP(ctx, cfg)
+	probeCtx := ctx
+	if previous == nil || previous.Mode != cage.GateOpen {
+		probeCtx = cage.WithColdStartProbe(ctx)
+	}
+	hostIP, hostErr := cage.ProbeExitIP(probeCtx, cfg)
 	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=host-exit error=%v ip=%s", hostErr, hostIP))
 	result, message := cage.CheckPassed, "终端、浏览器与宿主检测出口均未命中大陆网段，定位为非中国大陆且符合已保存的 IP 变化规则；此结论限于检测采样"
-	if missing := incompleteExitSamples(hostIP, hostErr, network.Egress, network.err, browser.Network, browserErr); missing != "" {
+	if !browserActive {
+		message = "无头模式：终端与宿主检测出口均未命中大陆网段，定位为非中国大陆且符合已保存的 IP 变化规则；此结论限于检测采样"
+	}
+	if missing := incompleteExitSamplesWithBrowser(hostIP, hostErr, network.Egress, network.err, browser.Network, browserErr, browserActive); missing != "" {
 		result, message = cage.CheckUnknown, missing
 	} else {
-		for _, ip := range []string{hostIP, network.Egress.IP, browser.Network.IP} {
+		exitIPs := []string{hostIP, network.Egress.IP}
+		if browserActive {
+			exitIPs = append(exitIPs, browser.Network.IP)
+		}
+		for _, ip := range exitIPs {
 			observed, why := s.checkExitPolicy(ctx, cfg, ip)
 			if observed == cage.CheckFailed {
 				result, message = observed, why
@@ -1415,10 +1479,194 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	granted = true
 	s.publishGate(state)
+	boundNIC, _ := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"))
+	savedReport := report
+	savedReport.Checks = append([]cage.SafetyCheck(nil), report.Checks...)
 	s.mu.Lock()
 	s.safety.VerifiedAt = time.Now()
+	s.safety.lastVerifiedRunID = state.RunID
+	s.safety.lastVerifiedConfig = cfg.Fingerprint()
+	s.safety.lastVerifiedNIC = boundNIC
+	s.safety.lastVerifiedExitIP = hostIP
+	s.safety.lastVerifiedReport = &savedReport
 	s.mu.Unlock()
 	return nil
+}
+
+// runFastWakeOrFullSafetyCheck attempts a fast, fault-drill-free safety
+// verification immediately after macOS wake when configuration, physical NIC,
+// and live exit IP are all unchanged for the same VM RunID. Any mismatch or
+// probe failure keeps the gate closed and falls back to the full runSafetyCheck.
+func (s *Server) runFastWakeOrFullSafetyCheck(expected networkRecovery) error {
+	ok, err := s.tryFastWakeSafetyCheck(expected)
+	if ok {
+		return nil
+	}
+	if err != nil {
+		diagnostics.Log("info", "network", "fast wake recovery fell back to full check: "+err.Error())
+	}
+	return s.runSafetyCheck()
+}
+
+func (s *Server) tryFastWakeSafetyCheck(expected networkRecovery) (bool, error) {
+	if err := s.attach(); err != nil {
+		return false, err
+	}
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		return false, err
+	}
+	if err = cfg.RequireManagedProxy(s.profile); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	paused := s.networkPaused || s.closing
+	prevRunID := s.safety.lastVerifiedRunID
+	prevConfig := s.safety.lastVerifiedConfig
+	prevNIC := s.safety.lastVerifiedNIC
+	prevExitIP := s.safety.lastVerifiedExitIP
+	prevReport := s.safety.lastVerifiedReport
+	s.mu.Unlock()
+	if paused {
+		return false, context.Canceled
+	}
+	if prevRunID == "" || prevRunID != expected.RunID || prevConfig != cfg.Fingerprint() || prevExitIP == "" || prevReport == nil {
+		return false, errors.New("no matching prior verified baseline")
+	}
+	// Require a previously passed fail-closed verification for this exact RunID and config.
+	if err := prevReport.Authorizes(prevRunID, prevConfig, time.Now()); err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(s.operationContext(), 30*time.Second)
+	defer cancel()
+
+	// Verify physical uplink NIC and mihomo binding did not change across sleep.
+	configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
+	currentNIC, err := s.proxyEgressInterface(ctx)
+	if err != nil || currentNIC == "" || prevNIC == "" || currentNIC != prevNIC || !proxyBindingMatches(configPath, currentNIC) {
+		return false, errors.New("physical uplink changed or unverified across wake")
+	}
+	// Verify live host proxy exit IP is unchanged and still satisfies exit policy
+	// using the relaxed cold-start / wake probe timeout budget.
+	hostIP, err := cage.ProbeExitIPCold(ctx, cfg)
+	if err != nil || hostIP == "" || hostIP != prevExitIP {
+		return false, errors.New("live exit IP changed or timed out across wake")
+	}
+	if state, _ := s.checkExitPolicy(ctx, cfg, hostIP); state != cage.CheckPassed {
+		return false, errors.New("exit policy no longer passed")
+	}
+	client, err := s.gateClient()
+	if err != nil {
+		return false, err
+	}
+	s.safetyOp.Lock()
+	s.mu.Lock()
+	paused = s.networkPaused
+	if !paused {
+		s.checkCancel = cancel
+	}
+	s.mu.Unlock()
+	if paused {
+		s.safetyOp.Unlock()
+		return false, context.Canceled
+	}
+	defer func() { s.mu.Lock(); s.checkCancel = nil; s.mu.Unlock() }()
+	state, err := client.BeginCheck(ctx)
+	if err == nil {
+		s.publishGate(state)
+	}
+	s.safetyOp.Unlock()
+	if err != nil {
+		return false, err
+	}
+	owned := state
+	granted := false
+	defer func() {
+		if !granted {
+			_, _ = client.CloseObserved(context.Background(), owned, "唤醒快速续期未完成，将执行完整重检")
+		}
+	}()
+	if state.RunID != prevRunID || state.Configuration != prevConfig {
+		return false, errors.New("gate run or configuration changed")
+	}
+	// Verify guest settings, zero *_PROXY env, resolver confinement, and live terminal egress/DNS.
+	timing := s.startMonitorTiming()
+	guest, guestIssue, _ := s.monitorGuestSettingsWithObservation(ctx, cfg, timing)
+	if guestIssue != "" {
+		return false, errors.New(guestIssue)
+	}
+	network, err := s.terminalNetworkObservation(ctx, state, client.Status)
+	if err != nil || !network.proxyVerified || !network.dnsObserved || network.Egress.IP != hostIP {
+		return false, errors.New("guest terminal egress/DNS mismatch across wake")
+	}
+	browserActive := browserProbeRequired(guest)
+	if browserActive {
+		browser, browserErr := s.browserExitObservation(ctx, cfg)
+		if browserErr != nil || browserSettingsMismatch(browser, cfg) != "" || browser.Network.IP != hostIP {
+			return false, errors.New("guest browser observation mismatch across wake")
+		}
+	}
+	now := time.Now()
+	report := cage.SafetyReport{
+		Policy:        cage.SafetyPolicyVersion,
+		ID:            randomToken()[:32],
+		RunID:         state.RunID,
+		CheckID:       state.CheckID,
+		Configuration: cfg.Fingerprint(),
+		CreatedAt:     now,
+	}
+	for _, check := range prevReport.Checks {
+		if !check.Critical {
+			continue
+		}
+		updated := check
+		updated.CheckedAt = now
+		switch check.ID {
+		case "guest_settings":
+			updated.Evidence = "唤醒快速续期：客机时区、语言、零代理环境变量与解析器边界均符合已应用配置"
+		case "browser_settings":
+			if !browserActive {
+				updated.Evidence = "无头模式唤醒快速续期：客机浏览器服务未运行，已跳过浏览器探针"
+			}
+		case "proxy_transport":
+			updated.Evidence = "唤醒快速续期：终端固定检测通道已确认代理出口与休眠前一致"
+		case "dns_transport":
+			updated.Evidence = "唤醒快速续期：固定 DoH 代理通道与客机解析器边界验证通过"
+		case "exit_consistency":
+			updated.Evidence = "唤醒快速续期：配置指纹、物理网卡与实时出口 IP 均未变化且符合出口策略"
+		case "fail_closed":
+			updated.Evidence = "唤醒快速续期：同运行实例配置与物理网卡未变，沿用本次启动已验证的故障关闭基线（免注入演练）"
+		}
+		report.Checks = append(report.Checks, updated)
+	}
+	if err := report.Authorizes(state.RunID, cfg.Fingerprint(), now); err != nil {
+		return false, err
+	}
+	s.safetyOp.Lock()
+	defer s.safetyOp.Unlock()
+	s.mu.Lock()
+	paused = s.networkPaused
+	s.mu.Unlock()
+	if paused || ctx.Err() != nil {
+		return false, context.Canceled
+	}
+	state, err = client.Grant(ctx, report)
+	if err != nil {
+		return false, err
+	}
+	granted = true
+	s.publishReport(report)
+	s.publishGate(state)
+	saved := report
+	saved.Checks = append([]cage.SafetyCheck(nil), report.Checks...)
+	s.mu.Lock()
+	s.safety.VerifiedAt = time.Now()
+	s.safety.ExitIP = hostIP
+	s.safety.lastVerifiedReport = &saved
+	s.safety.lastWakeAt = time.Time{}
+	s.mu.Unlock()
+	diagnostics.Log("info", "network", "fast wake recovery succeeded without fault injection drill")
+	return true, nil
 }
 
 // isMaintenanceInstallJob names background download/install jobs during which
@@ -1589,10 +1837,11 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 			}
 		}
 	}
+	var guest guestObservation
 	if issue == "" {
-		issue, recoverable = s.monitorGuestSettings(ctx, cfg, timing)
+		guest, issue, recoverable = s.monitorGuestSettingsWithObservation(ctx, cfg, timing)
 	}
-	if issue == "" {
+	if issue == "" && browserProbeRequired(guest) {
 		browser, e := s.browserObservation(ctx, cfg, false)
 		if e != nil {
 			s.closeIdleBrowserConnections()
@@ -1625,6 +1874,8 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 		} else if mismatch := browserSettingsMismatch(browser, cfg); mismatch != "" {
 			issue = "浏览器配置检查未通过：" + mismatch
 		}
+	} else if issue == "" {
+		timing.stage("browser_settings_skipped_headless")
 	}
 	if issue != "" {
 		timing.result = "observation_failed"
@@ -1641,12 +1892,39 @@ const transientBrowserTabOpenMessage = "打开标签时浏览器控制暂时无�
 
 const guestProbeRetryDelay = 500 * time.Millisecond
 
-// monitorGuestSettings reads the guest's time zone and language back. The
-// probe only reads, so an SSH connection that ended before it reported gets
-// one fresh connection before the gate closes. Any other failure, or a
-// second lost connection, closes the gate as before.
+// browserProbeRequired reports whether safety verification must query the
+// guest browser controller. Only positive guest evidence that
+// browser-session.service is inactive allows skipping the browser probe
+// (Headless mode); missing or active status fails safe and keeps the check.
+func browserProbeRequired(obs guestObservation) bool {
+	return obs.BrowserServiceActive == nil || *obs.BrowserServiceActive
+}
+
+func guestEnvironmentBoundaryIssue(v guestObservation) string {
+	if len(v.ProxyEnvPresent) > 0 {
+		return "客机环境变量检测到代理变量残留（" + strings.Join(v.ProxyEnvPresent, ", ") + "），违反零代理痕迹基线"
+	}
+	if v.Resolvers.Count != nil && (*v.Resolvers.Count <= 0 || v.Resolvers.Confined == nil || !*v.Resolvers.Confined) {
+		return "客机解析器指向环境外地址或未配置，查询可能绕过加密 DNS"
+	}
+	return ""
+}
+
+// monitorGuestSettings reads the guest's time zone, language, and environment
+// network boundary back. The probe only reads, so an SSH connection that ended
+// before it reported gets one fresh connection before the gate closes. Any
+// other failure, or a second lost connection, closes the gate as before.
 func (s *Server) monitorGuestSettings(ctx context.Context, cfg cage.Config, timing *monitorTiming) (issue string, recoverable bool) {
-	input := map[string]any{"stage": "environment", "timezone": cfg.Timezone, "locale": cfg.Locale}
+	_, issue, recoverable = s.monitorGuestSettingsWithObservation(ctx, cfg, timing)
+	return issue, recoverable
+}
+
+func (s *Server) monitorGuestSettingsWithObservation(ctx context.Context, cfg cage.Config, timing *monitorTiming) (guest guestObservation, issue string, recoverable bool) {
+	managementHost := "192.168.5.2"
+	if containerenv.Configured(s.profile) {
+		managementHost = containerenv.GatewayIP
+	}
+	input := map[string]any{"stage": "environment", "timezone": cfg.Timezone, "locale": cfg.Locale, "management_host": managementHost}
 	guest, err := s.guestObservation(ctx, input)
 	if guestProbeTransportLost(err) {
 		timing.stage("guest_settings_transport_lost")
@@ -1662,13 +1940,17 @@ func (s *Server) monitorGuestSettings(ctx context.Context, cfg cage.Config, timi
 	// An unclassified failure's reason is raw command error text, which
 	// does not belong in the gate's close reason.
 	case errors.As(err, &probe) && probe.kind != "other":
-		return "系统时区或语言的运行状态无法确认：" + probe.reason() + "。请重新检测", true
+		return guest, "系统时区或语言的运行状态无法确认：" + probe.reason() + "。请重新检测", true
 	case err != nil:
-		return "系统时区或语言的运行状态无法确认，请重新检测", true
+		return guest, "系统时区或语言的运行状态无法确认，请重新检测", true
 	case !guestSettingsMatch(guest, cfg):
-		return "系统时区或语言的运行状态无法确认，请重新检测", false
+		return guest, "系统时区或语言的运行状态无法确认，请重新检测", false
+	default:
+		if boundaryIssue := guestEnvironmentBoundaryIssue(guest); boundaryIssue != "" {
+			return guest, boundaryIssue, false
+		}
 	}
-	return "", false
+	return guest, "", false
 }
 
 // A control timeout while a tab is opening is not evidence that the browser's

@@ -8,13 +8,58 @@ import (
 	"net"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v3"
 )
+
+var (
+	errTransientInterfaceProbe = errors.New("transient host interface probe timeout")
+	darwinPhysicalCacheTTL     = 15 * time.Second
+	darwinProbeRetryDelay      = 200 * time.Millisecond
+)
+
+// IsTransientInterfaceProbeError reports whether a physical NIC probe failed
+// solely due to a transient macOS command timeout (networksetup/scutil).
+func IsTransientInterfaceProbeError(err error) bool {
+	return errors.Is(err, errTransientInterfaceProbe)
+}
+
+type darwinPhysicalCacheEntry struct {
+	iface      string
+	expiresAt  time.Time
+	generation uint64
+	hookKey    [4]uintptr
+}
+
+var (
+	darwinPhysicalCacheMu sync.Mutex
+	darwinPhysicalCache   darwinPhysicalCacheEntry
+)
+
+func darwinHookKey() [4]uintptr {
+	return [4]uintptr{
+		reflect.ValueOf(runDarwinNetworksetup).Pointer(),
+		reflect.ValueOf(runDarwinRoute).Pointer(),
+		reflect.ValueOf(runDarwinScutilNWI).Pointer(),
+		reflect.ValueOf(listNetInterfaces).Pointer(),
+	}
+}
+
+// InvalidatePhysicalInterfaceCache forces the next PhysicalInterface query to
+// re-probe host routing state immediately.
+func InvalidatePhysicalInterfaceCache() {
+	darwinPhysicalCacheMu.Lock()
+	darwinPhysicalCache = darwinPhysicalCacheEntry{}
+	darwinPhysicalCacheMu.Unlock()
+	notifyRouteChange()
+}
 
 var (
 	runDarwinNetworksetup = func(ctx context.Context) ([]byte, error) {
@@ -48,15 +93,58 @@ func PhysicalInterface(ctx context.Context) (string, error) {
 }
 
 func darwinPhysicalInterface(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	hardware, err := runDarwinNetworksetup(ctx)
+	gen := currentRouteGeneration()
+	hooks := darwinHookKey()
+	now := time.Now()
+	darwinPhysicalCacheMu.Lock()
+	cached := darwinPhysicalCache
+	darwinPhysicalCacheMu.Unlock()
+	if cached.iface != "" && cached.generation == gen && cached.hookKey == hooks && now.Before(cached.expiresAt) && InterfaceAvailable(cached.iface) {
+		return cached.iface, nil
+	}
+	name, err := darwinPhysicalInterfaceOnce(ctx)
+	if err != nil && IsTransientInterfaceProbeError(err) && ctx.Err() == nil {
+		// One fast debounce retry avoids tearing down active connections on a
+		// transient macOS networksetup/scutil stall during Wi-Fi/5G handoff.
+		timer := time.NewTimer(darwinProbeRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", err
+		case <-timer.C:
+		}
+		name, err = darwinPhysicalInterfaceOnce(ctx)
+	}
 	if err != nil {
+		return "", err
+	}
+	darwinPhysicalCacheMu.Lock()
+	darwinPhysicalCache = darwinPhysicalCacheEntry{
+		iface:      name,
+		expiresAt:  time.Now().Add(darwinPhysicalCacheTTL),
+		generation: currentRouteGeneration(),
+		hookKey:    hooks,
+	}
+	darwinPhysicalCacheMu.Unlock()
+	return name, nil
+}
+
+func darwinPhysicalInterfaceOnce(ctx context.Context) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	hardware, err := runDarwinNetworksetup(probeCtx)
+	if err != nil {
+		if (errors.Is(probeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)) && ctx.Err() == nil {
+			return "", fmt.Errorf("无法读取物理网卡，请检查主机网络后重试：%w", errTransientInterfaceProbe)
+		}
 		return "", errors.New("无法读取物理网卡，请检查主机网络后重试")
 	}
-	route, _ := runDarwinRoute(ctx)
-	nwi, err := runDarwinScutilNWI(ctx)
+	route, _ := runDarwinRoute(probeCtx)
+	nwi, err := runDarwinScutilNWI(probeCtx)
 	if err != nil {
+		if (errors.Is(probeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)) && ctx.Err() == nil {
+			return "", fmt.Errorf("无法读取系统网络状态，请检查主机网络或重启 Cage 后重试：%w", errTransientInterfaceProbe)
+		}
 		return "", errors.New("无法读取系统网络状态，请检查主机网络或重启 Cage 后重试")
 	}
 	usable := map[string]bool{}
@@ -68,7 +156,7 @@ func darwinPhysicalInterface(ctx context.Context) (string, error) {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		addresses, _ := iface.Addrs()
+		addresses, _ := netInterfaceAddrs(iface)
 		for _, address := range addresses {
 			ip, _, err := net.ParseCIDR(address.String())
 			if err == nil && ip.To4() != nil && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() {
@@ -151,7 +239,36 @@ func selectPhysicalInterface(route, hardware, nwi string, usable map[string]bool
 // via Tailscale or a directly attached private subnet on another host interface
 // get a per-node interface-name so they follow the host's route to that node
 // while DNS and public proxy nodes remain pinned to the physical uplink.
+func loopbackInterfaceName() string {
+	if runtime.GOOS == "darwin" {
+		return "lo0"
+	}
+	return "lo"
+}
+
+func nodePortFromConfig(node map[string]any) int {
+	switch v := node["port"].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case uint64:
+		return int(v)
+	case float64:
+		return int(v)
+	case string:
+		p, _ := strconv.Atoi(strings.TrimSpace(v))
+		return p
+	default:
+		return 0
+	}
+}
+
 func BindInterface(data []byte, name string) ([]byte, error) {
+	return BindInterfaceWithOptions(data, name, 0)
+}
+
+func BindInterfaceWithOptions(data []byte, name string, allowedLoopbackPort int) ([]byte, error) {
 	if name == "" {
 		return nil, errors.New("缺少物理网卡，不能启动代理")
 	}
@@ -178,8 +295,14 @@ func BindInterface(data []byte, name string) ([]byte, error) {
 		prefetchNodeHosts(directServers, name, dnsConfig, &resolver, true)
 		for _, item := range nodes {
 			if node, ok := item.(map[string]any); ok {
+				top, _ := node["server"].(string)
+				servers := nodeServers(node)
 				dialerProxy, _ := node["dialer-proxy"].(string)
-				if routed, _ := resolveNodeServersInterface(nodeServers(node), dialerProxy, name, dnsConfig, &resolver, true); routed != "" {
+				if isExplicitLoopbackUpstreamNode(top, servers, nodePortFromConfig(node), allowedLoopbackPort) {
+					// Exempted host-local upstream proxy (127.0.0.1:<port>) must bind
+					// loopback instead of physical NIC so IP_BOUND_IF does not break dialing.
+					node["interface-name"] = loopbackInterfaceName()
+				} else if routed, _ := resolveNodeServersInterface(servers, dialerProxy, name, dnsConfig, &resolver, true); routed != "" {
 					node["interface-name"] = routed
 				} else if _, bound := node["interface-name"]; bound {
 					node["interface-name"] = name
@@ -195,6 +318,7 @@ func BindInterface(data []byte, name string) ([]byte, error) {
 // makes BindingMatches fail, but must not hide a retired local server.
 type runtimeProxyBinding struct {
 	top, dialer, iface string
+	port               int
 	servers            []string
 	invalid            bool
 }
@@ -205,6 +329,7 @@ func (p *runtimeProxyBinding) UnmarshalYAML(node *yaml.Node) error {
 		return err
 	}
 	p.top, _ = config["server"].(string)
+	p.port = nodePortFromConfig(config)
 	p.servers = nodeServers(config)
 	var ok bool
 	if v := config["dialer-proxy"]; v != nil {
@@ -264,13 +389,25 @@ func readRuntimeBindings(path string) (*runtimeBindings, error) {
 }
 
 func BoundInterface(path string) (string, error) {
+	return BoundInterfaceWithOptions(path, 0)
+}
+
+func BoundInterfaceForProfile(profile, path string) (string, error) {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return "", err
+	}
+	return BoundInterfaceWithOptions(path, allowedPort)
+}
+
+func BoundInterfaceWithOptions(path string, allowedLoopbackPort int) (string, error) {
 	config, err := readRuntimeBindings(path)
 	if err != nil {
 		return "", err
 	}
-	local := newLocalServers()
+	local := newLocalServersWithLoopbackPort(allowedLoopbackPort)
 	for _, proxy := range config.Proxies {
-		if local.containsNode(proxy.top, proxy.servers) {
+		if local.containsNodeWithPort(proxy.top, proxy.servers, proxy.port) {
 			return "", ErrLocalProxyNode
 		}
 	}
@@ -281,6 +418,18 @@ func BoundInterface(path string) (string, error) {
 // expected physical uplink and any per-node host route interfaces (such as
 // Tailscale or directly attached private subnets) for direct proxy nodes.
 func BindingMatches(path, physical string) bool {
+	return BindingMatchesWithOptions(path, physical, 0)
+}
+
+func BindingMatchesForProfile(profile, path, physical string) bool {
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return false
+	}
+	return BindingMatchesWithOptions(path, physical, allowedPort)
+}
+
+func BindingMatchesWithOptions(path, physical string, allowedLoopbackPort int) bool {
 	if physical == "" {
 		return false
 	}
@@ -288,13 +437,13 @@ func BindingMatches(path, physical string) bool {
 	if err != nil || config.Interface != physical {
 		return false
 	}
-	local := newLocalServers()
+	local := newLocalServersWithLoopbackPort(allowedLoopbackPort)
 	directServers := make([]string, 0, len(config.Proxies))
 	for _, proxy := range config.Proxies {
-		if proxy.invalid || local.containsNode(proxy.top, proxy.servers) {
+		if proxy.invalid || local.containsNodeWithPort(proxy.top, proxy.servers, proxy.port) {
 			return false
 		}
-		if strings.TrimSpace(proxy.dialer) == "" {
+		if strings.TrimSpace(proxy.dialer) == "" && !isExplicitLoopbackUpstreamNode(proxy.top, proxy.servers, proxy.port, allowedLoopbackPort) {
 			directServers = append(directServers, proxy.servers...)
 		}
 	}
@@ -307,6 +456,12 @@ func BindingMatches(path, physical string) bool {
 	)
 	prefetchNodeHosts(directServers, physical, dnsConfig, &resolver, false)
 	for _, proxy := range config.Proxies {
+		if isExplicitLoopbackUpstreamNode(proxy.top, proxy.servers, proxy.port, allowedLoopbackPort) {
+			if proxy.iface != loopbackInterfaceName() {
+				return false
+			}
+			continue
+		}
 		want, inconclusive := resolveNodeServersInterface(proxy.servers, proxy.dialer, physical, dnsConfig, &resolver, false)
 		have := proxy.iface
 		if have == physical {
@@ -367,9 +522,15 @@ func (e *StaleInterfaceError) Error() string {
 // matches the host's current egress NIC and per-node host routes.
 func CheckInterfaceBinding(ctx context.Context, profile string) error {
 	configPath := filepath.Join(Dir(profile), "config.yaml")
+	allowedPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return err
+	}
 	return checkInterfaceBindingWith(ctx, configPath, func(ctx context.Context) (string, error) {
 		return EgressInterface(ctx, profile)
-	}, BindingMatches)
+	}, func(path, physical string) bool {
+		return BindingMatchesWithOptions(path, physical, allowedPort)
+	})
 }
 
 func checkInterfaceBindingWith(

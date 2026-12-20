@@ -182,6 +182,25 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 		return c, p, egressErr
 	}
 	p.EgressInterface = egress
+	if trusted, err := managedproxy.NormalizeTrustedUtunInterfaces(p.TrustedUtunInterfaces); err != nil {
+		return c, p, err
+	} else {
+		p.TrustedUtunInterfaces = strings.Join(trusted, ",")
+	}
+	if _, err := managedproxy.NormalizeLocalUpstreamProxy(p.LocalUpstreamProxy); err != nil {
+		return c, p, err
+	}
+	p.LocalUpstreamProxy = strings.TrimSpace(p.LocalUpstreamProxy)
+	switch p.ClaudeDefaultMode {
+	case "", "acceptEdits", "default", "bypassPermissions":
+	default:
+		return c, p, errors.New("Claude 默认权限策略仅支持 acceptEdits、default 或 bypassPermissions")
+	}
+	switch p.ProjectMountMode {
+	case "", "auto", "virtiofs", "reverse-sshfs":
+	default:
+		return c, p, errors.New("项目挂载模式仅支持 auto、virtiofs 或 reverse-sshfs")
+	}
 	p.BrowserHomeURL = strings.TrimSpace(browserHomeURL(p))
 	home, e := url.Parse(p.BrowserHomeURL)
 	if e != nil || home == nil || (home.Scheme != "https" && home.Scheme != "http") || home.Hostname() == "" || home.User != nil {

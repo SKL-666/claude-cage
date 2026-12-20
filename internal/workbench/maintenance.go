@@ -349,13 +349,8 @@ func maintenanceProxyFailure(action string, cause error, blocked []string, unrev
 }
 
 func guestDisplayScale(profile string) (string, error) {
-	var prefs Preferences
-	data, err := os.ReadFile(filepath.Join(profile, "workbench.json"))
-	if err == nil {
-		if err = json.Unmarshal(data, &prefs); err != nil {
-			return "", fmt.Errorf("读取工作台画质设置失败: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
+	prefs, err := readGuestStartPreferences(profile)
+	if err != nil {
 		return "", err
 	}
 	if prefs.BalancedDisplay {
@@ -364,22 +359,44 @@ func guestDisplayScale(profile string) (string, error) {
 	return "2", nil
 }
 
+func readGuestStartPreferences(profile string) (Preferences, error) {
+	var prefs Preferences
+	data, err := os.ReadFile(filepath.Join(profile, "workbench.json"))
+	if err == nil {
+		if err = json.Unmarshal(data, &prefs); err != nil {
+			return prefs, fmt.Errorf("读取工作台画质设置失败: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return prefs, err
+	}
+	return prefs, nil
+}
+
 // Read the workbench preference at service startup so CLI and desktop launches
 // use the same setting without modifying the network configuration.
 func StartGuestServices(ctx context.Context, configPath string, stdout, stderr io.Writer) error {
-	scale, err := guestDisplayScale(filepath.Dir(configPath))
+	profile := filepath.Dir(configPath)
+	prefs, err := readGuestStartPreferences(profile)
 	if err != nil {
 		return err
 	}
+	scale := "2"
+	if prefs.BalancedDisplay {
+		scale = "1.5"
+	}
+	headless := "1"
+	if prefs.EnableGuestBrowser {
+		headless = "0"
+	}
 	themePrefix := ""
-	if v := resolvedGuestTheme(filepath.Dir(configPath)); v != "" {
+	if v := resolvedGuestTheme(profile); v != "" {
 		themePrefix = "GUEST_THEME=" + v + "\n"
 	}
 	cfg, err := cage.Load(configPath)
 	if err != nil {
 		return err
 	}
-	return runMaintenanceScript(ctx, configPath, cfg, "CAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+cfg.StartScript(), maintenanceOptions{}, stdout, stderr)
+	return runMaintenanceScript(ctx, configPath, cfg, "WORKBENCH_HEADLESS="+headless+"\nCAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+cfg.StartScript(), maintenanceOptions{}, stdout, stderr)
 }
 
 func RunMaintenanceScript(ctx context.Context, configPath, script string, stdout, stderr io.Writer) error {

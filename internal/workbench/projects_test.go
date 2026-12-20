@@ -269,8 +269,8 @@ func TestProjectActionsUseExplicitDirectoryWithoutSwitchingProject(t *testing.T)
 	}
 	session := s.terminals.get(terminal.ID)
 	defer session.close()
-	if script := session.cmd.Args[len(session.cmd.Args)-1]; !strings.HasPrefix(script, "cd "+shellescape.Quote(guestPath(a))+" &&") {
-		t.Fatalf("terminal command opened a different directory: %s", script)
+	if script := session.cmd.Args[len(session.cmd.Args)-1]; !strings.Contains(script, "cd "+shellescape.Quote(guestPath(a))+" &&") || !strings.Contains(script, "unshare -m") || !strings.Contains(script, guestPath(b)) {
+		t.Fatalf("terminal command did not isolate explicit directory: %s", script)
 	}
 	var editorWorkspace string
 	s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {

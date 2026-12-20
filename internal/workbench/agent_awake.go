@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,13 +15,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/keepawake"
 )
 
 //go:embed agent_activity.py
 var agentActivityProbe []byte
 
-const agentAwakePoll = 5 * time.Second
+const (
+	agentAwakePoll            = 5 * time.Second
+	sessionIdleReleaseTimeout = 5 * time.Minute
+)
 
 type awakePreferences struct {
 	Enabled    bool   `json:"enabled"`
@@ -215,8 +220,61 @@ func (s *Server) sampleAgentAwake(ctx context.Context) agentAwakeSample {
 		now := time.Now()
 		s.terminals.applyAwakeTerminals(&sample.Snapshot, sample.Terminals, now)
 		sample.Tasks = append(sample.Tasks, s.mobileCLI.awakeTasks(now)...)
+		sample.Tasks = append(sample.Tasks, s.hostCLIActiveTasks()...)
+		sample.Tasks = append(sample.Tasks, s.terminals.recentActivityTasks(now, sessionIdleReleaseTimeout)...)
+		sample.Tasks = append(sample.Tasks, s.egressActivityTasks(ctx, now, sessionIdleReleaseTimeout)...)
+		sample.Tasks = dedupeAwakeTasks(sample.Tasks)
 	}
 	return agentAwakeSample{snapshot: sample.Snapshot, err: err}
+}
+
+func (s *Server) hostCLIActiveTasks() []keepawake.Task {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.hostCLIUses) == 0 {
+		return nil
+	}
+	tasks := make([]keepawake.Task, 0, len(s.hostCLIUses))
+	for use := range s.hostCLIUses {
+		tasks = append(tasks, keepawake.Task{
+			ID:    awakeTaskID("host-cli", fmt.Sprintf("%p", use)),
+			State: "running",
+		})
+	}
+	return tasks
+}
+
+func (s *Server) egressActivityTasks(ctx context.Context, now time.Time, idleWindow time.Duration) []keepawake.Task {
+	client, err := s.gateClient()
+	if err != nil {
+		return nil
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	state, err := client.Status(statusCtx)
+	if err != nil || state.Mode != cage.GateOpen || state.RunID == "" {
+		return nil
+	}
+	if state.Connections > 0 || (!state.LastActivity.IsZero() && now.Sub(state.LastActivity) < idleWindow) {
+		return []keepawake.Task{{ID: awakeTaskID("egress-gate", state.RunID), State: "running"}}
+	}
+	return nil
+}
+
+func dedupeAwakeTasks(tasks []keepawake.Task) []keepawake.Task {
+	if len(tasks) <= 1 {
+		return tasks
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	out := make([]keepawake.Task, 0, len(tasks))
+	for _, task := range tasks {
+		if _, dup := seen[task.ID]; dup {
+			continue
+		}
+		seen[task.ID] = struct{}{}
+		out = append(out, task)
+	}
+	return out
 }
 
 func awakeTaskID(session, request string) string {

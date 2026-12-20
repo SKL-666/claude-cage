@@ -11,16 +11,27 @@ import (
 // All guest platforms return the same observation contract. Do not infer a
 // transport failure from an unavailable sample or expose raw guest output.
 func incompleteExitSamples(hostIP string, hostErr error, terminal networkObservation, terminalErr error, browser networkObservation, browserErr error) string {
+	return incompleteExitSamplesWithBrowser(hostIP, hostErr, terminal, terminalErr, browser, browserErr, true)
+}
+
+func incompleteExitSamplesWithBrowser(hostIP string, hostErr error, terminal networkObservation, terminalErr error, browser networkObservation, browserErr error, includeBrowser bool) string {
 	var missing []string
-	for _, sample := range []struct {
+	samples := []struct {
 		name        string
 		observation networkObservation
 		err         error
 	}{
 		{"宿主", networkObservation{Status: 200, IP: hostIP}, hostErr},
 		{"虚拟机终端", terminal, terminalErr},
-		{"浏览器", browser, browserErr},
-	} {
+	}
+	if includeBrowser {
+		samples = append(samples, struct {
+			name        string
+			observation networkObservation
+			err         error
+		}{"浏览器", browser, browserErr})
+	}
+	for _, sample := range samples {
 		var reason string
 		switch {
 		case sample.err != nil:

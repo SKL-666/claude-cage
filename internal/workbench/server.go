@@ -134,6 +134,7 @@ type Server struct {
 	clientWorkspace         string
 	safety                  safetyState
 	recovery                networkRecovery
+	wakeNotify              chan struct{}
 	locations               map[string]Location
 	monitorCancel           context.CancelFunc
 	networkMonitorDone      chan struct{}
@@ -146,8 +147,9 @@ type Server struct {
 	proxyRebindFailures     int
 	proxyRebindNIC          string
 	pendingProxyRefresh     *pendingProxyRefresh // Accessed by serialized proxy operations.
-	proxyInterfaceLost      bool
-	proxyInterfaceError     string
+	proxyInterfaceLost        bool
+	proxyInterfaceError       string
+	proxyProbeTransientMisses int
 	proxyBindingCheck       proxyBindingCheck
 	checkCancel             context.CancelFunc
 	lifeContext             context.Context
@@ -390,6 +392,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/safety/check", s.safetyCheck)
 	mux.HandleFunc("POST /api/safety/close", s.pauseNetwork)
 	mux.HandleFunc("GET /api/safety/report", s.safetyExport)
+	mux.HandleFunc("POST /api/system/wake", s.systemWake)
 	mux.HandleFunc("GET /api/tailscale", s.tailnet)
 	mux.HandleFunc("POST /api/tailscale/{action}", s.tailnet)
 	mux.HandleFunc("GET /api/browser/tabs", s.browser)

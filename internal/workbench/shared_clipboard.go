@@ -355,7 +355,18 @@ func (s *Server) sharedClipboard(w http.ResponseWriter, r *http.Request) {
 	s.sharedDesktopClipboard(w, r, "")
 }
 
+func (s *Server) sharedClipboardEnabled() bool {
+	s.mu.Lock()
+	enabled := s.preferences.EnableSharedClipboard
+	s.mu.Unlock()
+	return enabled
+}
+
 func (s *Server) sharedDesktopClipboard(w http.ResponseWriter, r *http.Request, desktopID string) {
+	if !s.sharedClipboardEnabled() {
+		http.Error(w, "自动双向剪贴板同步已默认禁用；请使用终端 OSC 52 单向拷出或通过 claudecodeui 网页上传图片", http.StatusForbidden)
+		return
+	}
 	ctx, cancel, releaseSlot, available := s.acquireClipboardSlot(r.Context(), desktopID)
 	if !available {
 		http.Error(w, "剪贴板连接暂不可用", http.StatusConflict)
@@ -490,6 +501,10 @@ func (s *Server) clipboardArchive(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		s.releaseClipboardFiles(r.PathValue("id"))
 		jsonReply(w, map[string]bool{"ok": true})
+		return
+	}
+	if !s.sharedClipboardEnabled() {
+		http.Error(w, "自动双向剪贴板同步已默认禁用；请使用终端 OSC 52 单向拷出或通过 claudecodeui 网页上传图片", http.StatusForbidden)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)

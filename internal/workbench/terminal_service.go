@@ -704,6 +704,15 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 	}
+	if workspace != "" && !isClientMountPath(workspace) {
+		allowed := []string{workspace}
+		if folders, folderErr := s.projectFolders(workspace); folderErr == nil {
+			allowed = append(allowed, folders...)
+		}
+		if maskPaths := s.sessionMaskGuestPaths(allowed...); len(maskPaths) > 0 {
+			script = wrapProjectMountNamespace(maskPaths, script)
+		}
+	}
 	cmd := s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", script)
 	if input.requestContext != nil {
 		s.account.mu.Lock()

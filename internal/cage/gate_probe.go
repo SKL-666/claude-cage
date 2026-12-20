@@ -42,6 +42,27 @@ func ProbeExitIP(ctx context.Context, cfg Config) (string, error) {
 // the ones the core log consumer maps REALITY failures to.
 type selectedRouteProbe struct{}
 
+type coldStartProbeKey struct{}
+
+// WithColdStartProbe relaxes the per-request exit probe timeout from the
+// steady-state 7s budget to the cold-start / post-wake 14s budget so chained
+// proxies establishing fresh connections are not falsely timed out.
+func WithColdStartProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, coldStartProbeKey{}, true)
+}
+
+func exitProbeTimeoutForContext(ctx context.Context) time.Duration {
+	if cold, _ := ctx.Value(coldStartProbeKey{}).(bool); cold {
+		return coldStartExitProbeTimeout
+	}
+	return exitProbeRequestTimeout
+}
+
+// ProbeExitIPCold runs ProbeExitIP with the relaxed cold-start / wake timeout budget.
+func ProbeExitIPCold(ctx context.Context, cfg Config) (string, error) {
+	return ProbeExitIP(WithColdStartProbe(ctx), cfg)
+}
+
 // exitProbeService is a fixed public IPv4 echo endpoint. Each one is reached
 // only through the selected proxy, so any of them measures the same egress.
 type exitProbeService struct {
@@ -79,11 +100,13 @@ const exitProbeReachabilityURL = "https://www.gstatic.com/generate_204"
 const exitProbeIPv4Hint = "出口检测只接受公网 IPv4，节点出口只能访问 IPv6 地址时也可能这样中断，可先向代理服务商确认节点提供 IPv4 出口"
 
 const (
-	// exitProbeRequestTimeout bounds each individual echo service attempt.
-	// 7s accommodates higher-RTT residential proxy chains while keeping
-	// worst-case all-timeout (5*1s stagger + 7s = 12s) comfortably under
-	// diagnosticProbeTimeout (14s).
+	// exitProbeRequestTimeout bounds each individual echo service attempt in
+	// steady-state patrol (5-7s budget). Worst-case all-timeout (5*1s stagger +
+	// 7s = 12s) stays comfortably under diagnosticProbeTimeout (14s).
 	exitProbeRequestTimeout = 7 * time.Second
+	// coldStartExitProbeTimeout relaxes each echo service attempt during first
+	// cold start or post-wake recovery (12-15s budget) for chained proxy dials.
+	coldStartExitProbeTimeout = 14 * time.Second
 	// A slow service does not hold back the next one. Each service starts when
 	// every earlier one has failed or after this delay, whichever comes first.
 	// Worst-case all-timeout duration across exitProbeServices stays under
@@ -98,7 +121,7 @@ const (
 func probeExitIP(ctx context.Context, e *Egress, reachability string) (string, error) {
 	transport := &http.Transport{Proxy: nil, DialContext: e.DialContext, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: exitProbeRequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("probe redirect refused") }}
+	client := &http.Client{Transport: transport, Timeout: exitProbeTimeoutForContext(ctx), CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("probe redirect refused") }}
 	return probeExitIPServices(ctx, client, exitProbeServices, exitProbeStagger, reachability)
 }
 

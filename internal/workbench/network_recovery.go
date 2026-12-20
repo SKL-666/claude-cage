@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
@@ -29,6 +31,65 @@ type networkRecovery struct {
 	// pressureBackoff is set when a full recheck fails while memory pressure
 	// is current. The next attempt may run before Next once that pressure clears.
 	pressureBackoff bool
+	// fastWake marks a post-sleep lease expiry eligible for immediate
+	// fault-drill-free fast renewal when config, NIC, and exit IP are unchanged.
+	fastWake bool
+}
+
+const wakeRecoveryWindow = 60 * time.Second
+
+func (s *Server) wakeSignal() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.wakeNotify == nil {
+		s.wakeNotify = make(chan struct{}, 1)
+	}
+	return s.wakeNotify
+}
+
+func (s *Server) notifyWake() {
+	s.mu.Lock()
+	ch := s.wakeNotify
+	s.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) isRecentWakeLocked(now time.Time) bool {
+	return !s.safety.lastWakeAt.IsZero() && now.Sub(s.safety.lastWakeAt) <= wakeRecoveryWindow
+}
+
+// handleSystemWake marks a host wake event so any lease-expired gate skips the
+// fixed 15s wait and attempts fast wake verification first.
+func (s *Server) handleSystemWake(source string) {
+	now := time.Now()
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
+	s.safety.lastWakeAt = now
+	if s.recovery.RunID != "" && !s.networkPaused && s.recovery.Attempts == 0 {
+		s.recovery.Next = now
+		s.recovery.fastWake = true
+	}
+	s.mu.Unlock()
+	diagnostics.Log("info", "network", "system wake observed ("+source+"); fast wake recovery armed")
+	s.notifyWake()
+}
+
+func (s *Server) systemWake(w http.ResponseWriter, r *http.Request) {
+	if !s.hasTrustedView(r) && !desktopclient.EqualSecret(r.Header.Get(hostCLIHeader), hostCLIProof(s.token)) {
+		http.Error(w, "仅允许本机工作台或 CLI 触发唤醒通知", http.StatusForbidden)
+		return
+	}
+	s.handleSystemWake("native_wake")
+	jsonReply(w, map[string]bool{"ok": true})
 }
 
 // networkRecoveryPressureLimit bounds how long memory pressure postpones one
@@ -98,8 +159,26 @@ func (s *Server) scheduleNetworkRecovery(state cage.GateStatus) {
 	if s.networkPaused || s.closing || state.Mode != cage.GateClosed || state.Report == nil {
 		return
 	}
-	s.recovery = networkRecovery{RunID: state.RunID, Configuration: state.Configuration, Epoch: state.Epoch, PauseVersion: s.safety.pauseVersion, Next: time.Now().Add(15 * time.Second)}
-	diagnostics.Log("warn", "network", "temporary monitoring failure; full recheck scheduled: "+state.Reason)
+	now := time.Now()
+	delay := 15 * time.Second
+	fastWake := false
+	if state.Reason == "检查或监测授权已到期" && s.isRecentWakeLocked(now) {
+		delay = 0
+		fastWake = true
+	}
+	s.recovery = networkRecovery{
+		RunID:         state.RunID,
+		Configuration: state.Configuration,
+		Epoch:         state.Epoch,
+		PauseVersion:  s.safety.pauseVersion,
+		Next:          now.Add(delay),
+		fastWake:      fastWake,
+	}
+	if fastWake {
+		diagnostics.Log("info", "network", "wake lease expiry detected; fast wake renewal scheduled immediately")
+	} else {
+		diagnostics.Log("warn", "network", "temporary monitoring failure; full recheck scheduled: "+state.Reason)
+	}
 }
 
 func recoveryMatches(r networkRecovery, state cage.GateStatus, configuration string, paused bool, generation uint64) bool {
@@ -175,7 +254,11 @@ func (s *Server) recoverNetwork() {
 		}
 		diagnostics.Log("info", "network", fmt.Sprintf("automatic recheck no longer waits for memory pressure after %s (guest=%t, host=%t)", waited.Round(time.Second), guestPressure, resources.HostPressure))
 	}
-	_, _ = s.submitJob("network-recovery", func() error { return s.runNetworkRecovery(r, s.runSafetyCheck) })
+	recheck := s.runSafetyCheck
+	if r.fastWake && r.Attempts == 0 {
+		recheck = func() error { return s.runFastWakeOrFullSafetyCheck(r) }
+	}
+	_, _ = s.submitJob("network-recovery", func() error { return s.runNetworkRecovery(r, recheck) })
 }
 
 // memoryPressureCleared reports whether a recheck that failed under memory

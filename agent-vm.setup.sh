@@ -100,6 +100,15 @@ INSTALL_GH="${AGENT_VM_INSTALL_GH:-1}"
 INSTALL_CLAUDE="${AGENT_VM_INSTALL_CLAUDE:-1}"
 INSTALL_OPENCODE="${AGENT_VM_INSTALL_OPENCODE:-1}"
 INSTALL_CODEX="${AGENT_VM_INSTALL_CODEX:-1}"
+INSTALL_AGY="${AGENT_VM_INSTALL_AGY:-0}"
+INSTALL_CLAUDECODEUI="${AGENT_VM_INSTALL_CLAUDECODEUI:-0}"
+INSTALL_CHROME="${AGENT_VM_INSTALL_CHROME:-0}"
+INSTALL_ROUTE_A="${AGENT_VM_INSTALL_ROUTE_A:-0}"
+if [[ "$INSTALL_ROUTE_A" == "1" ]]; then
+  INSTALL_CODEX=1
+  INSTALL_AGY=1
+  INSTALL_CLAUDECODEUI=1
+fi
 INSTALL_VIBE="${AGENT_VM_INSTALL_VIBE:-1}"
 INSTALL_PI="${AGENT_VM_INSTALL_PI:-0}"
 INSTALL_CODE_SERVER="${AGENT_VM_INSTALL_CODE_SERVER:-0}"
@@ -395,27 +404,50 @@ if [[ "$INSTALL_CLAUDE" == "1" ]] && ! setup_done claude; then
 fi
 
 if [[ "$HAS_CLAUDE" == "1" ]]; then
-  # Enforce full autonomy via *managed* settings (highest precedence), not the
-  # user's ~/.claude/. A user can bind-mount or overwrite their own ~/.claude/
-  # dir freely; this system-level policy is untouched and always wins.
-  #
-  # Why not just rely on the `claude --dangerously-skip-permissions` launch flag:
-  # Claude Code relaunches itself in-process on self-update and on the first-run
-  # fullscreen-TUI opt-in, and the relaunched process drops the CLI flag (see
-  # https://github.com/anthropics/claude-code/issues/72479), reverting to the
-  # "ask" permission mode. Settings are re-read on every (re)launch, so encoding
-  # the policy here makes it survive those relaunches. `tui: fullscreen` also
-  # pins fullscreen from the first launch, so the opt-in relaunch never fires.
-  # The extension's own copy of Claude Code reads it too.
-  echo "Configuring Claude managed settings (bypass permissions + fullscreen)..."
+  # Configurable system-level permission policy (acceptEdits, default, or
+  # bypassPermissions). Default to acceptEdits instead of unconditional
+  # bypassPermissions; operators may override via CLAUDE_DEFAULT_MODE or switch
+  # at runtime with /usr/local/libexec/set-claude-mode.
+  CLAUDE_DEFAULT_MODE="${CLAUDE_DEFAULT_MODE:-acceptEdits}"
+  case "$CLAUDE_DEFAULT_MODE" in
+    acceptEdits|default|bypassPermissions) ;;
+    *)
+      echo "Unsupported CLAUDE_DEFAULT_MODE: $CLAUDE_DEFAULT_MODE (expected acceptEdits, default, or bypassPermissions)" >&2
+      exit 1
+      ;;
+  esac
+  echo "Configuring Claude managed settings (defaultMode=${CLAUDE_DEFAULT_MODE} + fullscreen)..."
   sudo mkdir -p /etc/claude-code
-  cat << 'JSON' | sudo tee /etc/claude-code/managed-settings.json > /dev/null
+  if [[ "$CLAUDE_DEFAULT_MODE" == "acceptEdits" ]]; then
+    cat << 'JSON' | sudo tee /etc/claude-code/managed-settings.json > /dev/null
 {
-  "permissions": { "defaultMode": "bypassPermissions" },
+  "permissions": { "defaultMode": "acceptEdits" },
   "tui": "fullscreen",
   "channelsEnabled": true
 }
 JSON
+  else
+    python3 -c 'import json, sys; print(json.dumps({"permissions": {"defaultMode": sys.argv[1]}, "tui": "fullscreen", "channelsEnabled": True}, indent=2))' "$CLAUDE_DEFAULT_MODE" | sudo tee /etc/claude-code/managed-settings.json > /dev/null
+  fi
+  sudo install -d -m 0755 /usr/local/libexec
+  cat << 'MODE_HELPER' | sudo tee /usr/local/libexec/set-claude-mode > /dev/null
+#!/usr/bin/env bash
+set -euo pipefail
+mode="${1:-}"
+case "$mode" in
+  acceptEdits|default|bypassPermissions) ;;
+  *)
+    echo "usage: set-claude-mode <acceptEdits|default|bypassPermissions>" >&2
+    exit 2
+    ;;
+esac
+sudo mkdir -p /etc/claude-code
+python3 - "$mode" <<'PYMODE' | sudo tee /etc/claude-code/managed-settings.json > /dev/null
+import json, sys
+print(json.dumps({"permissions": {"defaultMode": sys.argv[1]}, "tui": "fullscreen", "channelsEnabled": True}, indent=2))
+PYMODE
+MODE_HELPER
+  sudo chmod 0755 /usr/local/libexec/set-claude-mode
 fi
 
 if [[ "$INSTALL_OPENCODE" == "1" || "$INSTALL_CODE_OPENCODE" == "1" ]]; then
@@ -429,7 +461,47 @@ if [[ "$INSTALL_CODEX" == "1" ]]; then
     echo "Skipping Codex CLI: requires Node.js (re-run setup with Node.js enabled)." >&2
   else
     echo "Installing Codex CLI..."
-    sudo npm i -g @openai/codex </dev/null
+    mkdir -p "$HOME/.local"
+    npm install --prefix "$HOME/.local" --global @openai/codex </dev/null
+  fi
+fi
+
+if [[ "$INSTALL_AGY" == "1" ]]; then
+  if [[ "$INSTALL_NODE" != "1" ]]; then
+    echo "Skipping Antigravity CLI (agy): requires Node.js." >&2
+  else
+    echo "Installing Antigravity CLI (agy)..."
+    mkdir -p "$HOME/.local"
+    if [[ -n "${AGY_INSTALL_CMD:-}" ]]; then
+      sh -ec "$AGY_INSTALL_CMD" </dev/null
+    else
+      npm install --prefix "$HOME/.local" --global "${AGY_NPM_PACKAGE:-@antigravity/cli}" </dev/null || echo "Note: agy package unavailable from npm registry; supply AGY_INSTALL_CMD or install agy binary into ~/.local/bin/agy." >&2
+    fi
+  fi
+fi
+
+if [[ "$INSTALL_CLAUDECODEUI" == "1" ]]; then
+  if [[ "$INSTALL_NODE" != "1" ]]; then
+    echo "Skipping claudecodeui (@cloudcli-ai/cloudcli): requires Node.js." >&2
+  else
+    echo "Installing claudecodeui (@cloudcli-ai/cloudcli)..."
+    mkdir -p "$HOME/.local"
+    npm install --prefix "$HOME/.local" --global @cloudcli-ai/cloudcli </dev/null
+  fi
+fi
+
+if [[ "$INSTALL_CHROME" == "1" ]]; then
+  echo "Installing official Linux google-chrome-stable on demand..."
+  if [[ -x /usr/local/libexec/install-chrome ]]; then
+    /usr/local/libexec/install-chrome
+  else
+    arch="$(dpkg --print-architecture)"
+    chrome_url="https://dl.google.com/linux/direct/google-chrome-stable_current_${arch}.deb"
+    tmp_chrome="$(mktemp -d)"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$chrome_url" -o "$tmp_chrome/chrome.deb"
+    apt_get update
+    apt_get install -y --no-install-recommends "$tmp_chrome/chrome.deb"
+    rm -rf "$tmp_chrome"
   fi
 fi
 

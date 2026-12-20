@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
@@ -25,9 +26,20 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"github.com/Lee-xeo/Claude-Cage/internal/runscript"
 	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/ui"
 	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
+
+// statusOut routes VM startup and status messages to stderr whenever stdout is
+// a non-terminal OS file (pipe or redirected file), keeping piped JSON stdout
+// pure for tools like jq.
+func (s *start) statusOut() io.Writer {
+	if f, ok := s.io.Stdout.(*os.File); ok && !ui.IsTerminal(f) {
+		return s.io.Stderr
+	}
+	return s.io.Stdout
+}
 
 var errStop = errors.New("stop")
 
@@ -70,6 +82,17 @@ func (s *start) shares(writable bool) ([]vm.Mount, []mounts.FileMount) {
 	return s.built, s.builtFiles
 }
 
+func desiredMountType(inst *vm.Instance) string {
+	if runtime.GOOS == "darwin" && inst != nil && inst.VMType == "vz" {
+		if configPath := os.Getenv(cage.ConfigEnv); configPath != "" {
+			if cage.ProjectMountMode(filepath.Dir(configPath)) != vm.ReverseSSHFS {
+				return vm.VirtioFS
+			}
+		}
+	}
+	return vm.ReverseSSHFS
+}
+
 // applyShares gives the stopped VM its shares, and records the single files
 // of the volumes for the bind once it runs.
 func (s *start) applyShares(writable bool) error {
@@ -78,7 +101,16 @@ func (s *start) applyShares(writable bool) error {
 		return err
 	}
 	ms, files := s.shares(writable)
-	mt := vm.ReverseSSHFS
+	inst, _ := s.get(s.name)
+	mt := desiredMountType(inst)
+	if mt == vm.VirtioFS {
+		stripped := make([]vm.Mount, len(ms))
+		for i, m := range ms {
+			m.SSHFS = nil
+			stripped[i] = m
+		}
+		ms = stripped
+	}
 	if err := b.Edit(s.ctx, s.name, vm.Settings{Mounts: &ms, MountType: &mt}); err != nil {
 		s.warnf("Error: could not set the shares of VM '%s':\n%v", s.name, err)
 		return errStop
@@ -256,6 +288,21 @@ func sharesDiffer(inst *vm.Instance, want []vm.Mount) bool {
 		}
 		return out
 	}
+	expectedMT := desiredMountType(inst)
+	if expectedMT == vm.VirtioFS {
+		strip := func(ms []vm.Mount) []vm.Mount {
+			out := make([]vm.Mount, 0, len(ms))
+			for _, m := range ms {
+				if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
+					continue
+				}
+				m.SSHFS = nil
+				out = append(out, m)
+			}
+			return out
+		}
+		return !reflect.DeepEqual(strip(inst.Mounts), strip(want)) || inst.MountType != vm.VirtioFS
+	}
 	return !reflect.DeepEqual(norm(inst.Mounts), norm(want)) || inst.MountType != vm.ReverseSSHFS
 }
 
@@ -405,7 +452,7 @@ func (s *start) ensureRunningLocked() error {
 		}
 	}
 	if o.Reset && inst != nil {
-		fmt.Fprintf(s.io.Stdout, "Resetting VM '%s'...\n", s.name)
+		fmt.Fprintf(s.statusOut(), "Resetting VM '%s'...\n", s.name)
 		if !s.deleteVM(s.ctx, s.name) {
 			return errStop
 		}
@@ -422,7 +469,7 @@ func (s *start) ensureRunningLocked() error {
 	isNew := inst == nil
 	applyResize := false
 	if isNew {
-		fmt.Fprintf(s.io.Stdout, "Creating VM '%s'...\n", s.name)
+		fmt.Fprintf(s.statusOut(), "Creating VM '%s'...\n", s.name)
 		marks, err := s.cloneBase()
 		if err != nil {
 			s.warnf("Error: could not clone the base template into '%s':\n%v", s.name, err)
@@ -459,20 +506,20 @@ func (s *start) ensureRunningLocked() error {
 		// its settings and everything below still applies.
 		applyResize = true
 		if s.running() {
-			fmt.Fprintf(s.io.Stdout, "VM '%s' is currently running. It must be stopped to apply new settings.\n", s.name)
+			fmt.Fprintf(s.statusOut(), "VM '%s' is currently running. It must be stopped to apply new settings.\n", s.name)
 			if s.ui.CanAsk() && s.ui.AskYN("Stop the VM and apply changes?", false) {
-				fmt.Fprintln(s.io.Stdout, "Stopping VM...")
+				fmt.Fprintln(s.statusOut(), "Stopping VM...")
 				if err := s.stopToChange(); err != nil {
 					return err
 				}
 			} else {
-				fmt.Fprintln(s.io.Stdout, "Not applied: the VM keeps its current settings.")
+				fmt.Fprintln(s.statusOut(), "Not applied: the VM keeps its current settings.")
 				applyResize = false
 			}
 		}
 	}
 	if applyResize {
-		fmt.Fprintln(s.io.Stdout, "Updating VM settings...")
+		fmt.Fprintln(s.statusOut(), "Updating VM settings...")
 		if err := s.applyResources(); err != nil {
 			return err
 		}
@@ -504,9 +551,9 @@ func (s *start) ensureRunningLocked() error {
 		if !isNew {
 			switch {
 			case !wantWritable && !allReadOnly(inst):
-				fmt.Fprintf(s.io.Stdout, "Making every share of VM '%s' read-only...\n", s.name)
+				fmt.Fprintf(s.statusOut(), "Making every share of VM '%s' read-only...\n", s.name)
 			case wantWritable && allReadOnly(inst):
-				fmt.Fprintf(s.io.Stdout, "VM '%s' was left read-only by --readonly; making it writable again...\n", s.name)
+				fmt.Fprintf(s.statusOut(), "VM '%s' was left read-only by --readonly; making it writable again...\n", s.name)
 			}
 		}
 		if err := s.applyShares(wantWritable); err != nil {
@@ -580,7 +627,7 @@ func (s *start) boot() error {
 	if !host.WindowsPrereqs(s.io.Stdout, s.io.Stderr) {
 		return errStop
 	}
-	fmt.Fprintf(s.io.Stdout, "Starting VM '%s'...\n", s.name)
+	fmt.Fprintf(s.statusOut(), "Starting VM '%s'...\n", s.name)
 	b, _ := s.backend()
 	var log bytes.Buffer
 	if err := s.startVM(s.ctx, b, s.name, &log); err != nil {
@@ -702,23 +749,23 @@ func (s *start) afterBoot(isNew, wasRunning, wantWritable bool) error {
 			s.warnf("Error: --readonly cannot hold: VM '%s' runs with %s.", s.name, why)
 			return errStop
 		}
-		fmt.Fprintln(s.io.Stdout, "Read-only: the project and every other share (enforced on the host).")
+		fmt.Fprintln(s.statusOut(), "Read-only: the project and every other share (enforced on the host).")
 	}
 
 	s.terminfo()
 	if _, err := os.Stat(s.state.Path("runtime.sh")); err == nil {
-		fmt.Fprintln(s.io.Stdout, "Running user runtime setup...")
+		fmt.Fprintln(s.statusOut(), "Running user runtime setup...")
 		s.runHostScript(s.state.Path("runtime.sh"))
 	}
 	switch {
 	case guestRuntime != "":
 		if probe.runtimeFound {
-			fmt.Fprintln(s.io.Stdout, "Running project runtime setup...")
+			fmt.Fprintln(s.statusOut(), "Running project runtime setup...")
 			s.shellRun(nil, guest, "zsh", "-lc", `[ -f "$3" ] || exit 0; i="$(awk "$1" "$3")" && awk "$2" "$3" | "$i" -s`,
 				"agent-vm", runscript.ShebangAWK, runscript.StripCRAWK, guestRuntime)
 		}
 	case projectRuntime != "" && isFile(projectRuntime):
-		fmt.Fprintln(s.io.Stdout, "Running project runtime setup...")
+		fmt.Fprintln(s.statusOut(), "Running project runtime setup...")
 		s.runHostScript(projectRuntime)
 	}
 	s.bindFiles(isNew)
@@ -853,7 +900,7 @@ func (s *start) bindFiles(isNew bool) {
 	if len(entries) == 0 {
 		return
 	}
-	fmt.Fprintln(s.io.Stdout, "Mounting individual files...")
+	fmt.Fprintln(s.statusOut(), "Mounting individual files...")
 	// The paths as arguments, never in the script.
 	code, err := s.shellRun(nil, "", append([]string{"sudo", "bash", "-c", `
         set -e

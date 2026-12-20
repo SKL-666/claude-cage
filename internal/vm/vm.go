@@ -106,6 +106,10 @@ type SSHFS = spec.SSHFS
 // confining each mount to its host directory.
 const ReverseSSHFS = "reverse-sshfs"
 
+// VirtioFS is the native virtio-fs mount type used on Apple Virtualization.framework
+// where each configured mount exposes only its explicit directory.
+const VirtioFS = "virtiofs"
+
 // Settings change a VM. A zero field is left as it is.
 type Settings struct {
 	CPUs         int
@@ -138,11 +142,10 @@ var ephemeralPorts = [2]int{32768, 60999}
 var hostToolsPort = [2]int{18962, 18962}
 
 // guestOnlyPorts are the guest's own services on its loopback that only
-// programs in the guest use: the editor (code-server, 18080) and the web
-// VNC client (websockify, 16080). Never forwarded: the host reaches neither
-// through its own loopback, and a forward would only hold that port on the
-// host, or fail when something there already holds it.
-var guestOnlyPorts = [][2]int{{16080, 16080}, {18080, 18080}}
+// programs in the guest use: the editor (code-server, 18080), the web
+// VNC client (websockify, 16080), and the headless web workbench (3001,
+// exposed only via explicit unidirectional `cage ui` SSH local forwarding).
+var guestOnlyPorts = [][2]int{{16080, 16080}, {18080, 18080}, {3001, 3001}}
 
 // ShellOpts is a command run in a running VM.
 type ShellOpts struct {

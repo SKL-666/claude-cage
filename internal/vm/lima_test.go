@@ -576,6 +576,9 @@ func TestConfined(t *testing.T) {
 		{&Instance{MountType: ReverseSSHFS, Mounts: []Mount{{Location: "/p", SSHFS: &SSHFS{SFTPDriver: "openssh-sftp-server"}}}}, false},
 		{&Instance{MountType: "9p", Mounts: []Mount{{Location: "/p", SSHFS: b}}}, false},
 		{&Instance{Mounts: []Mount{{Location: "/p", SSHFS: b}}}, false},
+		{&Instance{VMType: "vz", MountType: VirtioFS, Mounts: []Mount{{Location: "/p", MountPoint: "/p", Writable: true}}}, true},
+		{&Instance{VMType: "qemu", MountType: VirtioFS, Mounts: []Mount{{Location: "/p", MountPoint: "/p", Writable: true}}}, false},
+		{&Instance{VMType: "vz", MountType: VirtioFS, Mounts: []Mount{{Location: "/", MountPoint: "/root", Writable: false}}}, false},
 	} {
 		if err := Confined(c.inst); (err == nil) != c.ok || err != nil && !errors.Is(err, ErrUnconfined) {
 			t.Errorf("%+v: %v", c.inst, err)

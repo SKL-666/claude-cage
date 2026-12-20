@@ -262,10 +262,16 @@ def observe_codex_process(proc, now, uptime):
         except (OSError, ValueError, TypeError, IndexError, KeyError):
             unknown = True
     auxiliary = any(arg in cli_args for arg in (b"app-server", b"mcp-server", b"exec-server"))
+    noninteractive_exec = any(arg in cli_args for arg in (b"exec", b"e", b"review"))
     unobserved = not found and not auxiliary
     cli_unknown = unobserved or any(status == "unknown" for _, status, _ in cli_sessions)
+    if noninteractive_exec and not auxiliary and not tasks:
+        # Route A headless `codex exec` / `codex review` workers may run briefly
+        # or with --ephemeral without writing a rollout descriptor.
+        tasks.append({"state": "running", "id": process_key})
+        cli_unknown = False
     if (terminal and len(cli_sessions) <= 1 and (cli_sessions or unobserved)
-            and not auxiliary and not any(arg in cli_args for arg in (b"exec", b"e", b"review"))):
+            and not auxiliary and not noninteractive_exec):
         # No rollout is materialized before the first turn or with --ephemeral.
         key = cli_sessions[0][0] if cli_sessions else process_key
         binding = {"terminalId": terminal, "taskId": key, "processAgeSeconds": age, "unknown": cli_unknown}
@@ -284,6 +290,27 @@ def observe_codex_process(proc, now, uptime):
     return tasks, terminals, unknown
 
 
+def claude_headless_runner(args):
+    return any(arg in (b"-p", b"--print") for arg in args[1:])
+
+
+def agy_worker_task(proc, exe, args):
+    program = exe.name
+    is_agy = (program == "agy" or
+              (program in ("node", "bun") and any(b"/agy" in arg or arg.endswith(b"agy") for arg in args[:3])))
+    if not is_agy:
+        return None
+    cli_args = args[1:]
+    if any(arg in (b"server", b"daemon", b"--version", b"-V", b"--help", b"-h") for arg in cli_args):
+        return None
+    if not any(arg in (b"-p", b"--prompt", b"run", b"exec") for arg in cli_args):
+        return None
+    fields = process_stat(proc)
+    if fields is None:
+        return None
+    return {"state": "running", "id": opaque("agy", proc.name, fields[19].decode())}
+
+
 def snapshot():
     result = {"bootId": str(uuid.UUID((PROC / "sys/kernel/random/boot_id").read_text().strip())),
               "tasks": [], "terminals": [], "unknown": False}
@@ -297,10 +324,20 @@ def snapshot():
             if proc.stat().st_uid != os.getuid():
                 continue
             exe = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
-            if proc.name not in registered and claude_program(exe) and process_stat(proc):
-                args = (proc / "cmdline").read_bytes().split(b"\0")
-                if not mobile_runner(args):
-                    result["unknown"] = True
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if proc.name not in registered and claude_program(exe, args):
+                fields = process_stat(proc)
+                if fields:
+                    if mobile_runner(args):
+                        pass
+                    elif claude_headless_runner(args):
+                        result["tasks"].append({"state": "running", "id": opaque("claude-headless", proc.name, fields[19].decode())})
+                    else:
+                        result["unknown"] = True
+            agy_task = agy_worker_task(proc, exe, args)
+            if agy_task:
+                result["tasks"].append(agy_task)
+                continue
             program = exe.name
             if program != "codex" and not re.fullmatch(r"codex-(?:aarch64|x86_64)-unknown-linux-(?:musl|gnu)", program):
                 continue

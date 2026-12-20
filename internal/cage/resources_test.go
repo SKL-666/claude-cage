@@ -226,7 +226,7 @@ func TestAutomaticAllocationIsCappedButManualKeepsHostShare(t *testing.T) {
 	t.Cleanup(func() { host.MemGiB, host.CPUs = oldMem, oldCPU })
 	t.Setenv("AGENT_VM_HOST_SHARE", "2")
 	host.CPUs = func() int { return 10 }
-	for _, tc := range []struct{ host, automatic, share int }{{64, 8, 32}, {24, 8, 12}, {16, 8, 8}, {8, 4, 4}, {4, 2, 2}} {
+	for _, tc := range []struct{ host, automatic, share int }{{64, 4, 32}, {24, 4, 12}, {16, 4, 8}, {8, 4, 4}, {4, 2, 2}} {
 		host.MemGiB = func() int { return tc.host }
 		memory, _, err := ResourceAllocation{Automatic: true}.Limits(HostMemory{})
 		if err != nil || memory != tc.automatic {
@@ -270,7 +270,7 @@ func TestWindowsStartMemoryAt16VCPUs(t *testing.T) {
 		available uint64
 		want      int
 	}{
-		{10 << 30, 7}, {6042 << 20, 4}, {3 << 30, 2}, {0, 7},
+		{10 << 30, 4}, {6042 << 20, 4}, {3 << 30, 2}, {0, 4},
 	} {
 		sample.physical = tc.available
 		if mem, cpu, err := auto.StartLimits(io.Discard); err != nil || mem != tc.want || cpu != 16 {
@@ -337,14 +337,14 @@ func TestWindowsStartMemoryFollowsCommitHeadroom(t *testing.T) {
 		known    bool
 		want     int
 	}{
-		{"after the page file grew", physical, 12 << 30, true, 8},
-		{"commit is the smaller sample", physical, 6656 << 20, true, 5},
+		{"after the page file grew", physical, 12 << 30, true, 4},
+		{"commit is the smaller sample", physical, 6656 << 20, true, 4},
 		{"physical is the smaller sample", 6042 << 20, 20 << 30, true, 4},
 		{"exactly the minimum plus reserve", physical, 3 << 30, true, 2},
-		{"commit not readable falls back to physical", physical, 0, false, 8},
+		{"commit not readable falls back to physical", physical, 0, false, 4},
 		{"commit not readable, physical small", 6042 << 20, 0, false, 4},
-		{"physical not readable falls back to commit", 0, 6656 << 20, true, 5},
-		{"nothing readable keeps the old ceiling", 0, 0, false, 8},
+		{"physical not readable falls back to commit", 0, 6656 << 20, true, 4},
+		{"nothing readable keeps the old ceiling", 0, 0, false, 4},
 	} {
 		sample.physical, sample.commit, sample.commitKnown = tc.physical, tc.commit, tc.known
 		if mem, _, err := auto.StartLimits(io.Discard); err != nil || mem != tc.want {

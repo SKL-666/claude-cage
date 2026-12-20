@@ -65,7 +65,16 @@ func (s *Server) startMonitors() {
 		defer s.monitors.Done()
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		lastTick := time.Now().Round(0)
+		wake := s.wakeSignal()
 		for ctx.Err() == nil {
+			nowWall := time.Now().Round(0)
+			if !lastTick.IsZero() && nowWall.Sub(lastTick) > 20*time.Second {
+				// Detect host sleep/wake wall-clock jumps even when running
+				// headless without Cage.app posting /api/system/wake.
+				s.handleSystemWake("wall_clock_jump")
+			}
+			lastTick = nowWall
 			// Long-running maintenance jobs own their own monitor and stop it
 			// before changing guest components. Other jobs cancel observation.
 			if !s.busy() {
@@ -74,12 +83,14 @@ func (s *Server) startMonitors() {
 			select {
 			case <-ctx.Done():
 				return
+			case <-wake:
 			case <-ticker.C:
 			}
 		}
 	}()
 	go func() {
 		defer s.monitors.Done()
+		managedproxy.StartRouteWatcher()
 		s.monitorNetwork(ctx)
 	}()
 }

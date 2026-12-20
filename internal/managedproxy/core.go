@@ -200,9 +200,28 @@ func apiOnSocket(ctx context.Context, socketPath, method, path string, body any,
 	return requestOnSocket(ctx, socketPath, method, path, body, reply)
 }
 
-// ProbeDelay measures one node against one target using the interactive speed-test budget.
+const (
+	steadyProbeDelayBudget    = 5 * time.Second
+	coldStartProbeDelayBudget = 14 * time.Second
+)
+
+// ProbeDelayBudget returns the tiered probe timeout budget: 5s for steady-state
+// patrol / interactive checks and 14s (12-15s tier) for cold-start / post-wake dials.
+func ProbeDelayBudget(cold bool) time.Duration {
+	if cold {
+		return coldStartProbeDelayBudget
+	}
+	return steadyProbeDelayBudget
+}
+
+// ProbeDelay measures one node against one target using the steady-state 5s budget.
 func ProbeDelay(ctx context.Context, profile, route, target string) (int, error) {
-	return probeDelay(ctx, profile, route, target, 5*time.Second)
+	return probeDelay(ctx, profile, route, target, steadyProbeDelayBudget)
+}
+
+// ProbeDelayCold measures one node using the relaxed 14s cold-start / wake budget.
+func ProbeDelayCold(ctx context.Context, profile, route, target string) (int, error) {
+	return probeDelay(ctx, profile, route, target, coldStartProbeDelayBudget)
 }
 
 // WarmSelectedRoute gives the applied chain time for its first connection
@@ -331,10 +350,10 @@ func runningStageError(err error) string {
 }
 
 func checkRunning(ctx context.Context, profile string, s Store) error {
-	if _, err := s.Route(); err != nil {
+	if _, err := s.RouteForProfile(profile); err != nil {
 		return err
 	}
-	bound, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml"))
+	bound, err := BoundInterfaceForProfile(profile, filepath.Join(Dir(profile), "config.yaml"))
 	if err != nil || bound == "" {
 		return &coreError{stage: "readiness.bound-interface", err: err}
 	}
@@ -593,7 +612,7 @@ func Stop(profile string) error {
 	}, func() bool { return launchdProcessAlive(pid) })
 }
 func Start(ctx context.Context, profile string, s Store) error {
-	if _, err := s.Route(); err != nil {
+	if _, err := s.RouteForProfile(profile); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
@@ -609,8 +628,12 @@ func Start(ctx context.Context, profile string, s Store) error {
 	if err != nil {
 		return err
 	}
+	allowedLoopbackPort, err := readAllowedLoopbackPort(profile)
+	if err != nil {
+		return err
+	}
 	path := filepath.Join(Dir(profile), "config.yaml")
-	if BindingMatches(path, name) && Running(ctx, profile, s) {
+	if BindingMatchesWithOptions(path, name, allowedLoopbackPort) && Running(ctx, profile, s) {
 		return nil
 	}
 	if err := Validate(ctx, profile, s); err != nil {
@@ -639,7 +662,7 @@ func Start(ctx context.Context, profile string, s Store) error {
 	if err != nil {
 		return err
 	}
-	b, err = BindInterface(b, name)
+	b, err = BindInterfaceWithOptions(b, name, allowedLoopbackPort)
 	if err != nil {
 		return err
 	}

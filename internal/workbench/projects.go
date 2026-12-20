@@ -140,10 +140,15 @@ type projectShare struct {
 	once      sync.Once
 	detach    func()
 	stderr    *fileControlStderr
+	watcher   *projectFileWatcher
+	virtiofs  bool
 }
 
 func (p *projectShare) stop() {
 	p.once.Do(func() {
+		if p.watcher != nil {
+			p.watcher.close()
+		}
 		if p.cmd != nil && p.cmd.Process != nil {
 			_ = p.cmd.Process.Kill()
 		}
@@ -234,15 +239,6 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	}
 	ctx, cancel := context.WithTimeout(s.operationContext(), 15*time.Second)
 	defer cancel()
-	mount := containerenv.NewShareMount(s.profile, guestPath(path))
-	// Stale FUSE mounts can remain after a control-service restart. Only reconnect
-	// this explicitly authorized path, without changing other projects' mounts.
-	prepared, err := s.guest(ctx, mount.Prepare())
-	if err != nil {
-		return errors.New("无法在 Cage 中准备项目目录")
-	}
-	// 挂载与 SFTP 服务使用同一组客机 UID/GID：客机工具把文件 chown 给自己时，宿主视为属主不变。
-	owner := parseGuestOwner(prepared)
 	probe, err := os.CreateTemp(path, ".cage-mount-probe-*")
 	if err != nil {
 		return fmt.Errorf("无法验证项目目录的读写权限：%w", err)
@@ -256,6 +252,29 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	if err = probe.Close(); err != nil {
 		return err
 	}
+
+	// Prefer native virtiofs mount when already provided by Apple Virtualization.framework:
+	// zero SFTP cache delay and zero duplicate FUSE transport.
+	if s.verifyNativeVirtioFSMount(ctx, guestPath(path), guestPath(probe.Name()), challenge) {
+		share := &projectShare{virtiofs: true}
+		s.mu.Lock()
+		if s.projectShares == nil {
+			s.projectShares = map[string]*projectShare{}
+		}
+		s.projectShares[path] = share
+		s.mu.Unlock()
+		return nil
+	}
+
+	mount := containerenv.NewShareMount(s.profile, guestPath(path))
+	// Stale FUSE mounts can remain after a control-service restart. Only reconnect
+	// this explicitly authorized path, without changing other projects' mounts.
+	prepared, err := s.guest(ctx, mount.Prepare())
+	if err != nil {
+		return errors.New("无法在 Cage 中准备项目目录")
+	}
+	// 挂载与 SFTP 服务使用同一组客机 UID/GID：客机工具把文件 chown 给自己时，宿主视为属主不变。
+	owner := parseGuestOwner(prepared)
 	// Present shared files as owned by the guest user. Host UID/GID values differ
 	// across platforms and otherwise make Git reject an explicitly shared repo.
 	s.mu.Lock()
@@ -281,6 +300,14 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	if cache {
+		// Fallback path (reverse-sshfs with 20s kernel cache): watch host edits
+		// with 100ms debounce and invalidate guest dentries via guestSession so
+		// host changes become visible in <300ms while keeping unified dependency trees.
+		if watcher, watchErr := startProjectFileWatcher(path, projectWatchDebounce, s.invalidateGuestProjectCache); watchErr == nil {
+			share.watcher = watcher
+		}
+	}
 	s.mu.Lock()
 	if s.projectShares == nil {
 		s.projectShares = map[string]*projectShare{}
@@ -288,6 +315,22 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	s.projectShares[path] = share
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Server) verifyNativeVirtioFSMount(ctx context.Context, target, probeGuest, challenge string) bool {
+	cmd := "test \"$(findmnt -n -o FSTYPE --target " + shellescape.Quote(target) + " 2>/dev/null)\" = virtiofs && test \"$(cat " + shellescape.Quote(probeGuest) + " 2>/dev/null)\" = " + shellescape.Quote(challenge)
+	_, err := s.guest(ctx, cmd)
+	return err == nil
+}
+
+func (s *Server) invalidateGuestProjectCache(ctx context.Context, _ []string) {
+	s.mu.Lock()
+	ready := s.ready && !s.closing
+	s.mu.Unlock()
+	if !ready {
+		return
+	}
+	_, _ = s.link().Quick(ctx, "echo 2 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null")
 }
 
 // projectFileCacheSeconds is how long the guest may answer from what it

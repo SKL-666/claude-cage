@@ -161,16 +161,40 @@ func (l *Lima) prepare() (*limaembed.Share, error) {
 	return l.share, nil
 }
 
-// Confined fails unless every share of inst is served by the builtin SFTP
-// server, over reverse-sshfs: the one server confined to its folder. No
-// other way into the host is started.
+// Confined fails unless every share of inst is confined to its explicit host
+// directory:
+//   - reverse-sshfs: served by the builtin SFTP server (all platforms / drivers)
+//   - virtiofs: ONLY on Apple Virtualization.framework (vz), where each
+//     VZVirtioFileSystemDeviceConfiguration confines access strictly to the
+//     configured host directory and enforces read-only at the hypervisor layer.
 func Confined(inst *Instance) error {
+	if len(inst.Mounts) == 0 {
+		return nil
+	}
+	if inst.MountType == VirtioFS {
+		if inst.VMType != limatype.VZ {
+			return fmt.Errorf("%w: %s is only confined under Apple vz, not %q", ErrUnconfined, VirtioFS, inst.VMType)
+		}
+		for _, m := range inst.Mounts {
+			if strings.TrimSpace(m.Location) == "" {
+				return fmt.Errorf("%w: empty virtiofs mount location", ErrUnconfined)
+			}
+			clean := filepath.Clean(m.Location)
+			if clean == string(filepath.Separator) || filepath.Dir(clean) == clean {
+				return fmt.Errorf("%w: refusing root virtiofs mount %s", ErrUnconfined, m.Location)
+			}
+			if home, err := os.UserHomeDir(); err == nil && home != "" && clean == filepath.Clean(home) {
+				return fmt.Errorf("%w: refusing home-root virtiofs mount %s", ErrUnconfined, m.Location)
+			}
+		}
+		return nil
+	}
 	for _, m := range inst.Mounts {
 		if m.SSHFS == nil || m.SSHFS.SFTPDriver != "builtin" {
 			return fmt.Errorf("%w: the share of %s is not served by the builtin SFTP server", ErrUnconfined, m.Location)
 		}
 	}
-	if len(inst.Mounts) > 0 && inst.MountType != ReverseSSHFS {
+	if inst.MountType != ReverseSSHFS {
 		return fmt.Errorf("%w: the mount type is %q, not %s", ErrUnconfined, inst.MountType, ReverseSSHFS)
 	}
 	return nil
@@ -866,6 +890,33 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 		if !allocation.Automatic && allocation.DiskGiB > 0 && int64(allocation.DiskGiB)<<30 > inst.Disk {
 			settings.DiskGiB = allocation.DiskGiB
 		}
+		profile := filepath.Dir(configPath)
+		if roMounts := cage.ResolveAgentKitMounts(profile); len(roMounts) > 0 {
+			existing := fromLima(inst)
+			merged := make([]Mount, 0, len(existing.Mounts)+len(roMounts))
+			for _, m := range existing.Mounts {
+				if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
+					continue
+				}
+				merged = append(merged, m)
+			}
+			useVirtioFS := runtime.GOOS == "darwin" && existing.VMType == limatype.VZ && cage.ProjectMountMode(profile) != ReverseSSHFS
+			for _, ro := range roMounts {
+				m := Mount{Location: ro.Location, MountPoint: ro.MountPoint, Writable: false}
+				if !useVirtioFS {
+					m.SSHFS = &SSHFS{SFTPDriver: "builtin"}
+				}
+				merged = append(merged, m)
+			}
+			settings.Mounts = &merged
+			if useVirtioFS {
+				mt := VirtioFS
+				settings.MountType = &mt
+			}
+		} else if runtime.GOOS == "darwin" && inst.VMType == limatype.VZ && cage.ProjectMountMode(profile) == VirtioFS {
+			mt := VirtioFS
+			settings.MountType = &mt
+		}
 	}
 	if err := l.Edit(ctx, name, settings); err != nil {
 		return err
@@ -981,13 +1032,20 @@ func (l *Lima) Shell(ctx context.Context, name string, o ShellOpts) (int, error)
 	if inst.Config.User.Shell != nil {
 		shell = shellescape.Quote(*inst.Config.User.Shell)
 	}
+	useTTY := isTerminal(o.Stdout) && (o.Interactive || isTerminal(o.Stdin))
 	script := cd + " ; exec " + shell + " -l"
 	if len(o.Args) > 0 {
 		q := make([]string, len(o.Args))
 		for i, a := range o.Args {
 			q[i] = shellescape.Quote(a)
 		}
-		script += " -c " + shellescape.Quote(strings.Join(q, " "))
+		if !useTTY {
+			// Non-TTY pipeline purity: route login-shell startup output to
+			// stderr so stdout carries only the command's raw stream (e.g. JSON).
+			script = cd + " ; exec 3>&1 1>&2; exec " + shell + " -l -c " + shellescape.Quote("exec 1>&3 3>&-; "+strings.Join(q, " "))
+		} else {
+			script += " -c " + shellescape.Quote(strings.Join(q, " "))
+		}
 	}
 	sshExe, err := sshutil.NewSSHExe()
 	if err != nil {
@@ -1004,10 +1062,11 @@ func (l *Lima) Shell(ctx context.Context, name string, o ShellOpts) (int, error)
 		opts = sshutil.SSHOptsRemovingControlPath(opts)
 	}
 	args := append(append([]string{}, sshExe.Args...), sshutil.SSHArgsFromOpts(opts)...)
-	// A terminal when stdout is one, as limactl shell does, or when asked
-	// for and stdin is one.
-	if isTerminal(o.Stdout) || o.Interactive && isTerminal(o.Stdin) {
+	// Never force ssh -t when stdout is not a terminal (e.g. piped to jq).
+	if useTTY {
 		args = append(args, "-t")
+	} else {
+		args = append(args, "-T")
 	}
 	if _, ok := os.LookupEnv("COLORTERM"); ok {
 		args = append(args, "-o", "SendEnv=COLORTERM")

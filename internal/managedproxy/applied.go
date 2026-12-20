@@ -19,7 +19,7 @@ func Applied(profile, endpoint, revision string) (Store, error) {
 // selected environment route is valid. Revocation also covers that interval.
 // This decision depends on the current runtime file and host addresses.
 func retiredRouteCheck(profile string) error {
-	if _, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml")); errors.Is(err, ErrLocalProxyNode) {
+	if _, err := BoundInterfaceForProfile(profile, filepath.Join(Dir(profile), "config.yaml")); errors.Is(err, ErrLocalProxyNode) {
 		return err
 	}
 	return nil
@@ -32,7 +32,7 @@ func (p Store) checkApplied(profile, endpoint, revision string) error {
 	if _, ok := p.Find(p.Selected); !ok {
 		return ErrNoNodeSelected
 	}
-	if _, err := p.Route(); err != nil {
+	if _, err := p.RouteForProfile(profile); err != nil {
 		return err
 	}
 	if revision == "" || p.Revision == "" || revision != p.Revision || endpoint != p.Endpoint() {

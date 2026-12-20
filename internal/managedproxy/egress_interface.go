@@ -6,12 +6,65 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
+
+var (
+	trustedUtunPattern = regexp.MustCompile(`^utun[0-9]+$`)
+)
+
+// NormalizeTrustedUtunInterfaces parses an optional comma-separated allowlist
+// of macOS utun interfaces (e.g. "utun4,utun5"). Empty keeps all utun
+// interfaces excluded by default.
+func NormalizeTrustedUtunInterfaces(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if !trustedUtunPattern.MatchString(name) {
+			return nil, fmt.Errorf("受信任 utun 白名单包含无效网卡名 %q（仅允许 utun<数字>）", name)
+		}
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// NormalizeLocalUpstreamProxy validates an optional explicit host-local
+// controlled upstream proxy endpoint ("127.0.0.1:<port>"). Empty returns 0.
+func NormalizeLocalUpstreamProxy(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || host != "127.0.0.1" {
+		return 0, fmt.Errorf("本地受控上游代理仅允许显式 127.0.0.1:<port> 格式：%q", raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("本地受控上游代理端口无效：%q", raw)
+	}
+	return port, nil
+}
 
 // egressInterfacePreferenceFile is the profile preference file. The proxy
 // core is started from the workbench and from `cage proxy-start`, so both
@@ -67,6 +120,10 @@ func NormalizeEgressInterface(name string) (string, error) {
 // IPv4 address. A failed manual choice is returned as an error and is never
 // replaced with another NIC.
 func ChooseEgressInterface(ctx context.Context, selected string, automatic func(context.Context) (string, error)) (string, error) {
+	return ChooseEgressInterfaceWithOptions(ctx, selected, nil, automatic)
+}
+
+func ChooseEgressInterfaceWithOptions(ctx context.Context, selected string, trustedUtun []string, automatic func(context.Context) (string, error)) (string, error) {
 	name, err := NormalizeEgressInterface(selected)
 	if err != nil {
 		return "", err
@@ -74,20 +131,52 @@ func ChooseEgressInterface(ctx context.Context, selected string, automatic func(
 	if name == "" {
 		return automatic(ctx)
 	}
-	return requireEgressInterface(ctx, name)
+	return requireEgressInterfaceWithOptions(ctx, name, trustedUtun)
 }
 
 // EgressInterface is the interface the proxy core must bind for profile.
 func EgressInterface(ctx context.Context, profile string) (string, error) {
-	selected, err := readEgressInterfacePreference(profile)
+	selected, trustedUtun, _, err := readProfileNetworkPreferences(profile)
 	if err != nil {
 		return "", err
 	}
-	return ChooseEgressInterface(ctx, selected, automaticInterface)
+	return ChooseEgressInterfaceWithOptions(ctx, selected, trustedUtun, automaticInterface)
+}
+
+func isTrustedNonFakeIPUtun(iface net.Interface, trustedUtun []string) bool {
+	if runtime.GOOS != "darwin" || len(trustedUtun) == 0 || !slices.Contains(trustedUtun, iface.Name) {
+		return false
+	}
+	addresses, err := netInterfaceAddrs(iface)
+	if err != nil {
+		return false
+	}
+	hasRealIPv4 := false
+	for _, address := range addresses {
+		prefix, err := netip.ParsePrefix(address.String())
+		if err != nil {
+			continue
+		}
+		ip := prefix.Addr().Unmap()
+		if !ip.Is4() {
+			continue
+		}
+		if fakeIPPrefix.Contains(ip) {
+			return false
+		}
+		if !ip.IsLinkLocalUnicast() && !ip.IsLoopback() && !ip.IsUnspecified() {
+			hasRealIPv4 = true
+		}
+	}
+	return hasRealIPv4
 }
 
 // Resolve case on Windows before checking hardware eligibility.
 func requireEgressInterface(ctx context.Context, name string) (string, error) {
+	return requireEgressInterfaceWithOptions(ctx, name, nil)
+}
+
+func requireEgressInterfaceWithOptions(ctx context.Context, name string, trustedUtun []string) (string, error) {
 	ifaces, err := listNetInterfaces()
 	if err != nil {
 		return "", errHostNICUnreadable
@@ -98,6 +187,9 @@ func requireEgressInterface(ctx context.Context, name string) (string, error) {
 	}
 	if kind := classifyHostNIC(iface); kind != egressNICOK {
 		return "", egressNICError(iface.Name, kind)
+	}
+	if isTrustedNonFakeIPUtun(iface, trustedUtun) {
+		return iface.Name, nil
 	}
 	physical, err := listPhysicalNames(ctx, []net.Interface{iface})
 	if err != nil {
@@ -138,20 +230,47 @@ func ListHostNICs(ctx context.Context) ([]HostNIC, error) {
 }
 
 func readEgressInterfacePreference(profile string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(profile, egressInterfacePreferenceFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+	selected, _, _, err := readProfileNetworkPreferences(profile)
+	return selected, err
+}
+
+func readAllowedLoopbackPort(profile string) (int, error) {
+	_, _, port, err := readProfileNetworkPreferences(profile)
+	return port, err
+}
+
+func readProfileNetworkPreferences(profile string) (egress string, trustedUtun []string, localUpstreamPort int, err error) {
+	if profile == "" {
+		return "", nil, 0, nil
 	}
-	if err != nil || len(data) > 1<<20 {
-		return "", errEgressPreferenceUnreadable
+	data, readErr := os.ReadFile(filepath.Join(profile, egressInterfacePreferenceFile))
+	if errors.Is(readErr, os.ErrNotExist) {
+		return "", nil, 0, nil
+	}
+	if readErr != nil || len(data) > 1<<20 {
+		return "", nil, 0, errEgressPreferenceUnreadable
 	}
 	var prefs struct {
-		EgressInterface string `json:"egress_interface"`
+		EgressInterface       string `json:"egress_interface"`
+		TrustedUtunInterfaces string `json:"trusted_utun_interfaces"`
+		LocalUpstreamProxy    string `json:"local_upstream_proxy"`
 	}
 	if json.Unmarshal(data, &prefs) != nil {
-		return "", errEgressPreferenceInvalid
+		return "", nil, 0, errEgressPreferenceInvalid
 	}
-	return NormalizeEgressInterface(prefs.EgressInterface)
+	egress, err = NormalizeEgressInterface(prefs.EgressInterface)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	trustedUtun, err = NormalizeTrustedUtunInterfaces(prefs.TrustedUtunInterfaces)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	localUpstreamPort, err = NormalizeLocalUpstreamProxy(prefs.LocalUpstreamProxy)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	return egress, trustedUtun, localUpstreamPort, nil
 }
 
 func matchHostInterface(name string, ifaces []net.Interface, foldCase bool) (net.Interface, bool) {

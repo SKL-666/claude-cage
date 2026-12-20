@@ -49,6 +49,36 @@ type Preferences struct {
 	// if that NIC is missing, down, or has no routable IPv4, egress stays
 	// closed instead of switching to another NIC.
 	EgressInterface string `json:"egress_interface"`
+	// EnableGuestBrowser starts the guest X11/Firefox browser stack on boot.
+	// Off by default (Headless mode) to keep idle memory low and decouple CLI
+	// egress leases from X11/browser responsiveness.
+	EnableGuestBrowser bool `json:"enable_guest_browser,omitempty"`
+	// EnableSharedClipboard enables automatic host<->guest bidirectional
+	// clipboard synchronization. Off by default; use terminal OSC 52 copy-out
+	// or claudecodeui web image uploads instead.
+	EnableSharedClipboard bool `json:"enable_shared_clipboard,omitempty"`
+	// ClaudeDefaultMode selects the default permission mode written to guest
+	// /etc/claude-code/managed-settings.json ("acceptEdits", "default", or
+	// "bypassPermissions"). Empty uses the guest default ("acceptEdits").
+	ClaudeDefaultMode string `json:"claude_default_mode,omitempty"`
+	// TrustedUtunInterfaces is an optional comma-separated allowlist of macOS
+	// utun interfaces (e.g. "utun4") permitted as egress uplinks. Empty keeps
+	// all utun interfaces excluded by default.
+	TrustedUtunInterfaces string `json:"trusted_utun_interfaces,omitempty"`
+	// LocalUpstreamProxy optionally permits a single explicit host-local
+	// controlled upstream proxy endpoint ("127.0.0.1:<port>") with loopback
+	// routing exemption. Empty keeps all loopback proxy nodes rejected.
+	LocalUpstreamProxy string `json:"local_upstream_proxy,omitempty"`
+	// ProjectMountMode controls how macOS Apple VZ mounts authorized project
+	// directories: "" / "auto" prefers native virtiofs on Apple VZ with
+	// reverse-sshfs fallback, "virtiofs" requires virtiofs on VZ, and
+	// "reverse-sshfs" forces confined SFTP with FSEvents cache invalidation.
+	ProjectMountMode string `json:"project_mount_mode,omitempty"`
+	// EnableAgentKitMount enables read-only mounting of host agent-kit
+	// AGENTS.md and ~/.cc-switch/skills into the guest.
+	EnableAgentKitMount bool   `json:"enable_agent_kit_mount,omitempty"`
+	AgentKitAgentsMD    string `json:"agent_kit_agents_md,omitempty"`
+	AgentKitSkillsDir   string `json:"agent_kit_skills_dir,omitempty"`
 }
 
 type Settings struct {

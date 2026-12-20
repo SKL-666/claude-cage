@@ -30,7 +30,7 @@ func TestResourceAllocationSaveAndStartup(t *testing.T) {
 			t.Fatalf("startup limits = %d/%d, %v", m, c, err)
 		}
 	}
-	check(8, 5)
+	check(4, 5)
 	for _, body := range []string{
 		`{"allocation":{"automatic":false,"memory_gib":0,"cpus":2}}`,
 		`{"allocation":{"automatic":false,"memory_gib":13,"cpus":2}}`,
@@ -40,7 +40,7 @@ func TestResourceAllocationSaveAndStartup(t *testing.T) {
 		if w := request(s, "POST", "/api/environment/resources", s.origin, body, true); w.Code == 200 {
 			t.Fatalf("accepted invalid allocation: %s", body)
 		}
-		check(8, 5)
+		check(4, 5)
 	}
 	before, _ := os.ReadFile(s.configPath)
 	if w := request(s, "POST", "/api/environment/resources", s.origin, `{"allocation":{"automatic":false,"memory_gib":4,"cpus":2}}`, true); w.Code != 200 {
@@ -83,7 +83,7 @@ func TestResourceAllocationSaveAndStartup(t *testing.T) {
 	if w = request(s, "POST", "/api/environment/resources", s.origin, `{"allocation":{"automatic":true}}`, true); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	check(8, 5)
+	check(4, 5)
 }
 
 func TestWindowsAutomaticMemoryForStoppedAndRunningVM(t *testing.T) {
@@ -162,15 +162,24 @@ func TestWindowsAutomaticMemoryForStoppedAndRunningVM(t *testing.T) {
 		return 0, false
 	}
 	for _, automatic := range []bool{true, false} {
-		status := cage.ResourceStatus{Version: 1, UpdatedAt: time.Now(), Maximum: 4 << 30, CPUs: 16, AutomaticAtStart: automatic}
+		mem := uint64(4 << 30)
+		yamlMem := "4GiB"
+		if !automatic {
+			// The running VM was manually sized before the user restored auto.
+			mem = 2 << 30
+			yamlMem = "2GiB"
+		}
+		if err := os.WriteFile(filepath.Join(dir, "lima.yaml"), []byte("memory: "+yamlMem+"\ncpus: 16\ndisk: 24GiB\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		status := cage.ResourceStatus{Version: 1, UpdatedAt: time.Now(), Maximum: mem, CPUs: 16, AutomaticAtStart: automatic}
 		if err := writePrivate(filepath.Join(dir, "cage-resources.json"), status); err != nil {
 			t.Fatal(err)
 		}
 		if automatic {
 			check(4, false)
 		} else {
-			// The running VM was manually sized before the user restored auto.
-			check(7, true)
+			check(4, true)
 		}
 	}
 }

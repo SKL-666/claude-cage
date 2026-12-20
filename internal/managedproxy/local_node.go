@@ -18,13 +18,42 @@ var ErrLocalProxyNode = errors.New("本机代理端口不能用作节点。请�
 var localInterfaceAddrs = net.InterfaceAddrs
 
 type localServers struct {
-	hostname  string
-	addresses map[netip.Addr]bool
+	hostname            string
+	addresses           map[netip.Addr]bool
+	allowedLoopbackPort int
 }
 
 func newLocalServers() localServers {
+	return newLocalServersWithLoopbackPort(0)
+}
+
+func newLocalServersWithLoopbackPort(allowedLoopbackPort int) localServers {
 	host, _ := os.Hostname()
-	return localServers{hostname: strings.ToLower(strings.TrimSuffix(host, "."))}
+	return localServers{
+		hostname:            strings.ToLower(strings.TrimSuffix(host, ".")),
+		allowedLoopbackPort: allowedLoopbackPort,
+	}
+}
+
+func isExplicitLoopbackUpstreamNode(top string, servers []string, port, allowedPort int) bool {
+	if allowedPort <= 0 || port != allowedPort {
+		return false
+	}
+	check := func(s string) bool {
+		return strings.TrimSpace(s) == "127.0.0.1"
+	}
+	if top != "" && !check(top) {
+		return false
+	}
+	if len(servers) == 0 {
+		return check(top)
+	}
+	for _, s := range servers {
+		if !check(s) {
+			return false
+		}
+	}
+	return true
 }
 
 func (local *localServers) contains(server string) bool {
@@ -98,6 +127,13 @@ func legacyIPv4(host string) netip.Addr {
 // Enforce the local-address restriction on every declared server, even
 // the inactive top-level address of a WireGuard node with peers.
 func (local *localServers) containsNode(top string, servers []string) bool {
+	return local.containsNodeWithPort(top, servers, 0)
+}
+
+func (local *localServers) containsNodeWithPort(top string, servers []string, port int) bool {
+	if isExplicitLoopbackUpstreamNode(top, servers, port, local.allowedLoopbackPort) {
+		return false
+	}
 	if local.contains(top) {
 		return true
 	}
@@ -112,7 +148,11 @@ func (local *localServers) containsNode(top string, servers []string) bool {
 // BlockedNodes also covers imported dialer dependencies. Retain the original
 // records and IDs so that a user can inspect and replace their saved routes.
 func (s Store) BlockedNodes() map[string]string {
-	local := newLocalServers()
+	return s.blockedNodesWithLoopbackPort(0)
+}
+
+func (s Store) blockedNodesWithLoopbackPort(allowedLoopbackPort int) map[string]string {
+	local := newLocalServersWithLoopbackPort(allowedLoopbackPort)
 	blocked := map[string]string{}
 	dependents := map[string][]string{}
 	var queue []string
@@ -124,7 +164,7 @@ func (s Store) BlockedNodes() map[string]string {
 		}
 		for _, n := range src.Nodes {
 			top, _ := n.Config["server"].(string)
-			if local.containsNode(top, nodeServers(n.Config)) {
+			if local.containsNodeWithPort(top, nodeServers(n.Config), nodePortFromConfig(n.Config)) {
 				blocked[n.ID] = ErrLocalProxyNode.Error()
 				queue = append(queue, n.ID)
 			}

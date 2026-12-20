@@ -68,8 +68,13 @@ type proxyBindingCall struct {
 func (s *Server) proxyEgressInterface(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	selected := s.preferences.EgressInterface
+	trustedRaw := s.preferences.TrustedUtunInterfaces
 	s.mu.Unlock()
-	return managedproxy.ChooseEgressInterface(ctx, selected, physicalProxyInterface)
+	trustedUtun, err := managedproxy.NormalizeTrustedUtunInterfaces(trustedRaw)
+	if err != nil {
+		return "", err
+	}
+	return managedproxy.ChooseEgressInterfaceWithOptions(ctx, selected, trustedUtun, physicalProxyInterface)
 }
 
 // Reading the host route can block inside the operating system and does not
@@ -195,6 +200,18 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 		return
 	}
 	if observed.err != nil {
+		if managedproxy.IsTransientInterfaceProbeError(observed.err) && observed.bound != "" && proxyInterfaceAvailable(observed.bound) {
+			s.mu.Lock()
+			misses := s.proxyProbeTransientMisses
+			if misses < 1 {
+				s.proxyProbeTransientMisses = misses + 1
+				s.mu.Unlock()
+				diagnostics.Log("warn", "proxy", "transient host interface probe timeout while bound NIC "+observed.bound+" remains up; deferring one cycle before closing gate")
+				return
+			}
+			s.proxyProbeTransientMisses = 0
+			s.mu.Unlock()
+		}
 		reason := observed.err.Error()
 		s.invalidateProxyBindingCheck()
 		_ = s.closeProxyGate(reason)
@@ -210,6 +227,7 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 		return
 	}
 	s.mu.Lock()
+	s.proxyProbeTransientMisses = 0
 	lost := s.proxyNetworkLost
 	sameNIC := observed.name == s.proxyRebindNIC
 	wait := s.proxyRebindFailures > len(proxyRebindDelays) || time.Now().Before(s.proxyNetworkRetry)

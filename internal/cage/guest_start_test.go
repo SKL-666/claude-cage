@@ -56,7 +56,7 @@ func TestGuestStartMissingToolRecovery(t *testing.T) {
 sudo() { echo 'unexpected privileged action' >&2; exit 91; }
 ` + guestStart
 			cmd := exec.Command("bash", "-c", script)
-			cmd.Env = append(os.Environ(), "MISSING_TOOL="+tool)
+			cmd.Env = append(os.Environ(), "MISSING_TOOL="+tool, "WORKBENCH_HEADLESS=0")
 			out, err := cmd.CombinedOutput()
 			if err == nil || !strings.Contains(string(out), "Missing "+tool) {
 				t.Fatalf("missing tool did not stop startup: %v %s", err, out)
@@ -65,5 +65,21 @@ sudo() { echo 'unexpected privileged action' >&2; exit 91; }
 				t.Fatal("missing tool must not prompt disk destruction")
 			}
 		})
+	}
+}
+
+func TestGuestStartHeadlessDefaultSkipsX11AndBrowser(t *testing.T) {
+	skipGuestScriptOnWindows(t)
+	if !strings.Contains(guestStart, `WORKBENCH_HEADLESS="${WORKBENCH_HEADLESS:-1}"`) {
+		t.Fatal("guest-start.sh must default to headless mode")
+	}
+	if !strings.Contains(guestStart, "sudo systemctl stop browser-session browser-window-manager browser-display") {
+		t.Fatal("headless startup must keep display/browser services stopped")
+	}
+	if !strings.Contains(guestServices, "HOST=127.0.0.1") || !strings.Contains(guestServices, "SERVER_PORT=3001") || !strings.Contains(guestServices, "auth.db") {
+		t.Fatal("guest-services.sh must configure local-only web-workbench on 127.0.0.1:3001 with auth.db")
+	}
+	if strings.Contains(guestServices, "0.0.0.0") {
+		t.Fatal("guest-services.sh must not bind web-workbench to 0.0.0.0")
 	}
 }

@@ -32,10 +32,10 @@ func ResourceAllocationPath(configPath string) string {
 }
 
 // AutomaticMemoryCapGiB bounds the memory an automatically sized VM may grow
-// to. The host share (half of host memory by default) stays the ceiling for a
-// manually chosen allocation, so a 64 GiB host no longer starts every VM with
-// a 32 GiB budget the guest rarely needs.
-const AutomaticMemoryCapGiB = 8
+// to. Route A runs headless CLI workloads with elastic ballooning capped at
+// 4 GiB by default; users can still choose a higher manual ceiling up to the
+// host share.
+const AutomaticMemoryCapGiB = 4
 
 const (
 	// MinGuestMemoryGiB is the smallest guest an automatic allocation starts.

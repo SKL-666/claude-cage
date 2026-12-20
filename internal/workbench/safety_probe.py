@@ -179,8 +179,34 @@ def locale_observation(expected):
     return observation
 
 
+PROXY_ENV_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy",
+)
+
+
+def browser_service_active():
+    try:
+        completed = subprocess.run(
+            ["systemctl", "is-active", "browser-session.service"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        state = completed.stdout.strip()
+        if completed.returncode == 0 or state in ("active", "activating", "reloading"):
+            return True
+        if state in ("inactive", "failed", "deactivating", "unknown", ""):
+            return False
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 if args["stage"] in ("boundary", "environment"):
     result.update(tz=os.environ.get("TZ", ""), lang=os.environ.get("LANG", ""), lc_all=os.environ.get("LC_ALL", ""))
+    result["proxy_env_present"] = [key for key in PROXY_ENV_KEYS if os.environ.get(key)]
+    active = browser_service_active()
+    if active is not None:
+        result["browser_service_active"] = active
     try:
         result["system_timezone"] = Path("/etc/timezone").read_text().strip()
     except OSError:
@@ -192,6 +218,8 @@ if args["stage"] in ("boundary", "environment"):
         result["locale_valid"] = False
     result.update(locale_observation(args.get("locale") or os.environ.get("LC_ALL") or os.environ.get("LANG", "")))
     result.update(timezone_observation(args.get("timezone", "")))
+    if args["stage"] == "environment" and args.get("management_host"):
+        result["resolvers"] = resolver_observation(args["management_host"])
 
 if args["stage"] == "boundary":
     result["public_connected"] = connected(("1.1.1.1", 443))

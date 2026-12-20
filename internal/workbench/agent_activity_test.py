@@ -176,6 +176,22 @@ class GuestActivityTests(unittest.TestCase):
             stream.write('{"type":"event_msg"')
         self.assertEqual(([], [], True), self.sample_codex(proc))
 
+    def test_route_a_codex_exec_and_agy_workers(self):
+        # Ephemeral codex exec without rollout file still reports running task.
+        codex_exec = self.process(50)
+        (codex_exec / "cmdline").write_bytes(b"codex\0exec\0--ephemeral\0hello\0")
+        tasks, _, unknown = self.sample_codex(codex_exec)
+        self.assertFalse(unknown)
+        self.assertEqual(["running"], [t["state"] for t in tasks])
+
+        # agy -p reports running task; idle agy server does not.
+        agy_run = self.process(51)
+        task = activity.agy_worker_task(agy_run, Path("/usr/local/bin/agy"), [b"agy", b"-p", b"plan", b"--no-server"])
+        self.assertIsNotNone(task)
+        self.assertEqual("running", task["state"])
+        idle_server = activity.agy_worker_task(agy_run, Path("/usr/local/bin/agy"), [b"agy", b"server"])
+        self.assertIsNone(idle_server)
+
 
 if __name__ == "__main__":
     unittest.main()

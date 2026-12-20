@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+WORKBENCH_HEADLESS="${WORKBENCH_HEADLESS:-1}"
 missing_tool() {
   echo "Missing $1; this environment may have been created from an older base." >&2
   exit 1
 }
-for app in Xtigervnc openbox; do
-  command -v "$app" >/dev/null || missing_tool "$app"
-done
+if [ "$WORKBENCH_HEADLESS" != "1" ]; then
+  for app in Xtigervnc openbox; do
+    command -v "$app" >/dev/null || missing_tool "$app"
+  done
+fi
 # English text keeps its requested fonts. For missing Han glyphs, prefer the
 # Simplified Chinese face of the installed Noto collection.
 sudo tee /etc/fonts/conf.d/71-english-cjk-fallback.conf >/dev/null <<'FONTCONFIG'
@@ -39,13 +42,20 @@ if [ ! -s "$HOME/.config/workbench/browser-password" ]; then
   (umask 077; tmp=$(mktemp "$HOME/.config/workbench/.browser-password.XXXXXX"); od -An -N4 -tx1 /dev/urandom | tr -d ' \n' > "$tmp"; sync "$tmp" 2>/dev/null || true; mv -f "$tmp" "$HOME/.config/workbench/browser-password"; sync "$HOME/.config/workbench" 2>/dev/null || true)
 fi
 sudo install -d -o cage-browser -g cage-browser -m 0700 /home/cage-browser/.vnc
-cat "$HOME/.config/workbench/browser-password" | sudo -u cage-browser sh -c 'umask 077; tigervncpasswd -f > "$HOME/.vnc/passwd"'
+if [ "$WORKBENCH_HEADLESS" != "1" ] || command -v tigervncpasswd >/dev/null 2>&1; then
+  cat "$HOME/.config/workbench/browser-password" | sudo -u cage-browser sh -c 'umask 077; tigervncpasswd -f > "$HOME/.vnc/passwd"'
+fi
 sudo systemctl stop browser-session || true
+cage_ensure_firefox() {
 # Upgrade existing disks in place without changing personal profiles.
 cage_pin_firefox
 if ! cage_firefox_ready; then
   cage_apt_get update
   cage_install_firefox cage_apt_get
+fi
+}
+if [ "$WORKBENCH_HEADLESS" != "1" ]; then
+  cage_ensure_firefox
 fi
 # Publish per-VM control credentials for the browser process and SSH owner only.
 sudo env CAGE_DISPLAY_SCALE="${CAGE_DISPLAY_SCALE:-2}" CAGE_WORKSPACE="$PWD" CAGE_USER_HOME="$HOME" python3 - <<'PYCONTROL'
@@ -138,11 +148,25 @@ if ! systemctl is-active --quiet code-editor.service; then
   sudo /usr/local/libexec/editor-migrate
 fi
 sudo systemctl reset-failed code-editor.socket code-editor-forward.service code-editor.service browser-web-viewer.socket 2>/dev/null || true
-sudo systemctl start code-editor.socket browser-web-viewer.socket
-# Restored editor tabs can request their original URL as soon as Firefox starts.
-sudo systemctl restart browser-display browser-window-manager browser-session
+sudo systemctl start code-editor.socket
+if [ "$WORKBENCH_HEADLESS" = "1" ]; then
+  # Headless default mode: keep X11 display, VNC, and browser stack stopped
+  # until explicitly started on demand (e.g. OAuth login or claude --chrome).
+  sudo systemctl stop browser-session browser-window-manager browser-display browser-web-viewer.socket browser-web-viewer.service display-governor 2>/dev/null || true
+else
+  sudo systemctl start browser-web-viewer.socket
+  # Restored editor tabs can request their original URL as soon as Firefox starts.
+  sudo systemctl restart browser-display browser-window-manager browser-session
+fi
 if [ "${GUEST_THEME:-}" = light ] || [ "${GUEST_THEME:-}" = dark ]; then
   /usr/local/libexec/apply-theme "$GUEST_THEME" || echo 'theme: some preferences not updated' >&2
 fi
-sudo python3 /usr/local/lib/wait-services.py
-printf 'Services ready. Timezone=%s Locale=%s Browser=%s\n' "$CAGE_TZ" "$CAGE_LOCALE" "$BROWSER_LANG"
+if [ -x /usr/local/libexec/sync-agent-kit ]; then
+  /usr/local/libexec/sync-agent-kit || echo 'agent-kit: sync skipped' >&2
+fi
+if [ "$WORKBENCH_HEADLESS" = "1" ]; then
+  printf 'Services ready (headless). Timezone=%s Locale=%s Browser=%s\n' "$CAGE_TZ" "$CAGE_LOCALE" "$BROWSER_LANG"
+else
+  sudo python3 /usr/local/lib/wait-services.py
+  printf 'Services ready. Timezone=%s Locale=%s Browser=%s\n' "$CAGE_TZ" "$CAGE_LOCALE" "$BROWSER_LANG"
+fi

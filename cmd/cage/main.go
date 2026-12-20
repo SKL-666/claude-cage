@@ -278,6 +278,10 @@ func run() int {
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
+		if action == "run" || action == "run-by-name" {
+			releaseAwake := startCLIKeepAwake(ctx)
+			defer releaseAwake()
+		}
 		code, err := workbench.HostCLIWithOptions(ctx, path, action, parameters, options, os.Stdin, os.Stdout, os.Stderr)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -652,6 +656,12 @@ func run() int {
 			return fail(err)
 		}
 		return 0
+	}
+	if args[0] == "ui" {
+		return runUICommand(filepath.Dir(path), os.Getenv("AGENT_VM_LIMA_HOME"), args[1:], os.Stdout, os.Stderr)
+	}
+	if args[0] == "prune" {
+		return runPruneCommand(filepath.Dir(path), os.Getenv("AGENT_VM_LIMA_HOME"), args[1:], os.Stdout, os.Stderr)
 	}
 	if args[0] == "run" {
 		// Resolve the guest workdir from the caller before selecting the VM.
