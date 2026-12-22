@@ -161,9 +161,6 @@ fi
 if [ "${GUEST_THEME:-}" = light ] || [ "${GUEST_THEME:-}" = dark ]; then
   /usr/local/libexec/apply-theme "$GUEST_THEME" || echo 'theme: some preferences not updated' >&2
 fi
-if [ -x /usr/local/libexec/sync-agent-kit ]; then
-  /usr/local/libexec/sync-agent-kit || echo 'agent-kit: sync skipped' >&2
-fi
 CLAUDE_DEFAULT_MODE="${CLAUDE_DEFAULT_MODE:-acceptEdits}"
 if [ -x /usr/local/libexec/set-claude-mode ]; then
   applied_mode="$(sudo -n /usr/local/libexec/set-claude-mode "$CLAUDE_DEFAULT_MODE")"

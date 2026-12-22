@@ -697,9 +697,6 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.TrustedUtunInterfaces = s.preferences.TrustedUtunInterfaces
 	input.LocalUpstreamProxy = s.preferences.LocalUpstreamProxy
 	input.ProjectMountMode = s.preferences.ProjectMountMode
-	input.EnableAgentKitMount = s.preferences.EnableAgentKitMount
-	input.AgentKitAgentsMD = s.preferences.AgentKitAgentsMD
-	input.AgentKitSkillsDir = s.preferences.AgentKitSkillsDir
 	s.mu.Unlock()
 	// Clients predating the DNS options keep the saved ones.
 	if current, err := loadConfig(s.configPath); err == nil {

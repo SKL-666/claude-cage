@@ -881,19 +881,15 @@ func TestReconcileStartMountSettingsTransitions(t *testing.T) {
 
 	proj := "/tmp/cage-test-project"
 	off := false
-	ro := []cage.ReadOnlyHostMount{
-		{Location: "/tmp/stage/shared", MountPoint: cage.GuestAgentKitMountPoint},
-		{Location: "/tmp/stage/skills", MountPoint: cage.GuestSkillsMountPoint},
-	}
 
-	t.Run("auto without agent-kit upgrades reverse-sshfs to virtiofs", func(t *testing.T) {
+	t.Run("auto upgrades reverse-sshfs to virtiofs", func(t *testing.T) {
 		inst := Instance{
 			VMType:    limatype.VZ,
 			MountType: ReverseSSHFS,
 			Mounts:    []Mount{{Location: proj, MountPoint: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin"}}},
 		}
 		var s Settings
-		reconcileStartMountSettings(&inst, nil, "auto", "darwin", &s)
+		reconcileStartMountSettings(&inst, "auto", "darwin", &s)
 		if s.MountType == nil || *s.MountType != VirtioFS || s.VMType == nil || *s.VMType != limatype.VZ || s.Mounts == nil {
 			t.Fatalf("expected upgrade to virtiofs, got settings=%+v", s)
 		}
@@ -906,30 +902,6 @@ func TestReconcileStartMountSettingsTransitions(t *testing.T) {
 		}
 	})
 
-	t.Run("disabling agent-kit in auto mode stays confined under virtiofs", func(t *testing.T) {
-		inst := Instance{
-			VMType:    limatype.VZ,
-			MountType: ReverseSSHFS,
-			Mounts: []Mount{
-				{Location: proj, MountPoint: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin"}},
-				{Location: "/tmp/stage/shared", MountPoint: cage.GuestAgentKitMountPoint, Writable: false, SSHFS: &SSHFS{SFTPDriver: "builtin"}},
-				{Location: "/tmp/stage/skills", MountPoint: cage.GuestSkillsMountPoint, Writable: false, SSHFS: &SSHFS{SFTPDriver: "builtin"}},
-			},
-		}
-		var s Settings
-		reconcileStartMountSettings(&inst, nil, "auto", "darwin", &s)
-		if s.MountType == nil || *s.MountType != VirtioFS || s.Mounts == nil {
-			t.Fatalf("expected mountType virtiofs and updated mounts, got %+v", s)
-		}
-		got := apply(inst, s)
-		if len(got.Mounts) != 1 || got.Mounts[0].Location != proj || got.Mounts[0].SSHFS != nil {
-			t.Fatalf("expected only project mount without SSHFS, got %+v", got.Mounts)
-		}
-		if err := Confined(&got); err != nil {
-			t.Fatalf("Confined failed after disabling agent-kit: %v", err)
-		}
-	})
-
 	t.Run("explicit fallback virtiofs to reverse-sshfs restores builtin sshfs", func(t *testing.T) {
 		inst := Instance{
 			VMType:    limatype.VZ,
@@ -937,13 +909,13 @@ func TestReconcileStartMountSettingsTransitions(t *testing.T) {
 			Mounts:    []Mount{{Location: proj, MountPoint: proj, Writable: true}},
 		}
 		var s Settings
-		reconcileStartMountSettings(&inst, ro, ReverseSSHFS, "darwin", &s)
+		reconcileStartMountSettings(&inst, ReverseSSHFS, "darwin", &s)
 		if s.MountType == nil || *s.MountType != ReverseSSHFS || s.Mounts == nil {
 			t.Fatalf("expected fallback to reverse-sshfs, got %+v", s)
 		}
 		got := apply(inst, s)
-		if len(got.Mounts) != 3 {
-			t.Fatalf("expected 3 mounts, got %+v", got.Mounts)
+		if len(got.Mounts) != 1 {
+			t.Fatalf("expected 1 mount, got %+v", got.Mounts)
 		}
 		for _, m := range got.Mounts {
 			if m.SSHFS == nil || m.SSHFS.SFTPDriver != "builtin" {
@@ -967,7 +939,7 @@ func TestReconcileStartMountSettingsTransitions(t *testing.T) {
 			}},
 		}
 		var s Settings
-		reconcileStartMountSettings(&inst, nil, ReverseSSHFS, "darwin", &s)
+		reconcileStartMountSettings(&inst, ReverseSSHFS, "darwin", &s)
 		got := apply(inst, s)
 		if got.Mounts[0].SSHFS == nil || got.Mounts[0].SSHFS.SFTPDriver != "builtin" ||
 			got.Mounts[0].SSHFS.Cache == nil || *got.Mounts[0].SSHFS.Cache != false ||
@@ -994,7 +966,7 @@ func TestReconcileStartMountSettingsTransitions(t *testing.T) {
 			}},
 		}
 		var s Settings
-		reconcileStartMountSettings(&inst, nil, "auto", "darwin", &s)
+		reconcileStartMountSettings(&inst, "auto", "darwin", &s)
 		got := apply(inst, s)
 		if got.MountType != ReverseSSHFS || got.Mounts[0].SSHFS == nil || !slices.Equal(got.Mounts[0].SSHFS.ReadonlyNames, []string{".git"}) {
 			t.Fatalf("expected reverse-sshfs and ReadonlyNames preserved, got mountType=%s mounts=%+v", got.MountType, got.Mounts)

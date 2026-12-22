@@ -77,11 +77,6 @@ type Preferences struct {
 	// reverse-sshfs fallback, "virtiofs" requires virtiofs on VZ, and
 	// "reverse-sshfs" forces confined SFTP with FSEvents cache invalidation.
 	ProjectMountMode string `json:"project_mount_mode,omitempty"`
-	// EnableAgentKitMount enables read-only mounting of host agent-kit
-	// AGENTS.md and ~/.cc-switch/skills into the guest.
-	EnableAgentKitMount bool   `json:"enable_agent_kit_mount,omitempty"`
-	AgentKitAgentsMD    string `json:"agent_kit_agents_md,omitempty"`
-	AgentKitSkillsDir   string `json:"agent_kit_skills_dir,omitempty"`
 }
 
 type Settings struct {

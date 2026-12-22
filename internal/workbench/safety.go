@@ -976,36 +976,13 @@ func (s *Server) inspectVMLayout() (bool, bool) {
 	if yaml.Unmarshal(data, &spec) != nil {
 		return false, false
 	}
-	allowedRO := map[string]string{}
-	for _, ro := range cage.ResolveAgentKitMounts(s.profile) {
-		allowedRO[ro.MountPoint] = ro.Location
-	}
 	isVirtioFS := spec.MountType == "virtiofs" && (spec.VMType == "vz" || (spec.VMType == "" && runtime.GOOS == "darwin"))
 	isReverseSSHFS := spec.MountType == "reverse-sshfs"
-	shares := (isReverseSSHFS || isVirtioFS) && len(spec.Mounts) >= 1
-	workspaceFound := false
-	if shares {
-		for _, m := range spec.Mounts {
-			if paths.Equal(paths.Host(m.Location), paths.Host(workspace)) && m.MountPoint == guestPath(workspace) && m.Writable {
-				if isReverseSSHFS && m.SSHFS.Driver != "builtin" {
-					shares = false
-					break
-				}
-				workspaceFound = true
-				continue
-			}
-			if roLoc, ok := allowedRO[m.MountPoint]; ok && !m.Writable && paths.Equal(paths.Host(m.Location), paths.Host(roLoc)) {
-				if isReverseSSHFS && m.SSHFS.Driver != "builtin" {
-					shares = false
-					break
-				}
-				continue
-			}
-			shares = false
-			break
-		}
-		shares = shares && workspaceFound
-	}
+	shares := (isReverseSSHFS || isVirtioFS) && len(spec.Mounts) == 1 &&
+		paths.Equal(paths.Host(spec.Mounts[0].Location), paths.Host(workspace)) &&
+		spec.Mounts[0].MountPoint == guestPath(workspace) &&
+		spec.Mounts[0].Writable &&
+		(!isReverseSSHFS || spec.Mounts[0].SSHFS.Driver == "builtin")
 	return shares, len(spec.Networks) == 0
 }
 

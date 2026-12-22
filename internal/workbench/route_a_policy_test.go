@@ -29,8 +29,6 @@ func TestEffectiveClaudeDefaultModeAndPreservation(t *testing.T) {
 
 	s := testServer(t)
 	s.preferences.ClaudeDefaultMode = "bypassPermissions"
-	s.preferences.EnableAgentKitMount = true
-	s.preferences.AgentKitAgentsMD = "/tmp/AGENTS.md"
 	s.preferences.ProjectMountMode = "virtiofs"
 	s.preferences.TrustedUtunInterfaces = "utun4"
 	s.preferences.LocalUpstreamProxy = "127.0.0.1:7897"
@@ -45,7 +43,6 @@ func TestEffectiveClaudeDefaultModeAndPreservation(t *testing.T) {
 		t.Fatalf("proposed rejected partial payload: %d %s", w.Code, w.Body.String())
 	}
 	if v.Preferences.ClaudeDefaultMode != "bypassPermissions" ||
-		!v.Preferences.EnableAgentKitMount ||
 		v.Preferences.ProjectMountMode != "virtiofs" ||
 		v.Preferences.TrustedUtunInterfaces != "utun4" ||
 		v.Preferences.LocalUpstreamProxy != "127.0.0.1:7897" {

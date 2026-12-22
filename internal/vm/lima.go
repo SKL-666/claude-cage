@@ -895,11 +895,7 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 		}
 		profile := filepath.Dir(configPath)
 		existing := fromLima(inst)
-		roMounts, stageErr := cage.PrepareAgentKitStage(profile)
-		if stageErr != nil {
-			return stageErr
-		}
-		reconcileStartMountSettings(existing, roMounts, cage.ProjectMountMode(profile), runtime.GOOS, &settings)
+		reconcileStartMountSettings(existing, cage.ProjectMountMode(profile), runtime.GOOS, &settings)
 	}
 	if err := l.Edit(ctx, name, settings); err != nil {
 		return err
@@ -942,16 +938,8 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 	})
 }
 
-func reconcileStartMountSettings(existing *Instance, roMounts []cage.ReadOnlyHostMount, mountMode, goos string, settings *Settings) {
-	merged := make([]Mount, 0, len(existing.Mounts)+len(roMounts))
-	hadAgentKit := false
-	for _, m := range existing.Mounts {
-		if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
-			hadAgentKit = true
-			continue
-		}
-		merged = append(merged, m)
-	}
+func reconcileStartMountSettings(existing *Instance, mountMode, goos string, settings *Settings) {
+	merged := append([]Mount(nil), existing.Mounts...)
 	hasReadonlyNames := false
 	for _, m := range merged {
 		if m.SSHFS != nil && len(m.SSHFS.ReadonlyNames) > 0 {
@@ -960,16 +948,13 @@ func reconcileStartMountSettings(existing *Instance, roMounts []cage.ReadOnlyHos
 		}
 	}
 	useVirtioFS := goos == "darwin" && existing.VMType == limatype.VZ && mountMode != ReverseSSHFS && !hasReadonlyNames
-	mountsChanged := len(roMounts) > 0 || hadAgentKit
+	mountsChanged := false
 	if useVirtioFS {
 		for i := range merged {
 			if merged[i].SSHFS != nil {
 				merged[i].SSHFS = nil
 				mountsChanged = true
 			}
-		}
-		for _, ro := range roMounts {
-			merged = append(merged, Mount{Location: ro.Location, MountPoint: ro.MountPoint, Writable: false})
 		}
 		if existing.MountType != VirtioFS || mountsChanged {
 			mt := VirtioFS
@@ -990,14 +975,6 @@ func reconcileStartMountSettings(existing *Instance, roMounts []cage.ReadOnlyHos
 			merged[i].SSHFS = &copied
 			mountsChanged = true
 		}
-	}
-	for _, ro := range roMounts {
-		merged = append(merged, Mount{
-			Location:   ro.Location,
-			MountPoint: ro.MountPoint,
-			Writable:   false,
-			SSHFS:      &SSHFS{SFTPDriver: "builtin"},
-		})
 	}
 	if existing.MountType == VirtioFS || (mountMode == ReverseSSHFS && existing.MountType != ReverseSSHFS && len(merged) > 0) {
 		mt := ReverseSSHFS

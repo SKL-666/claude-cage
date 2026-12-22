@@ -856,10 +856,7 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 		oldPrefs.AutoTimezone != v.Preferences.AutoTimezone ||
 		oldPrefs.AutoLanguage != v.Preferences.AutoLanguage ||
 		oldPrefs.EnableGuestBrowser != v.Preferences.EnableGuestBrowser ||
-		oldPrefs.ProjectMountMode != v.Preferences.ProjectMountMode ||
-		oldPrefs.EnableAgentKitMount != v.Preferences.EnableAgentKitMount ||
-		oldPrefs.AgentKitAgentsMD != v.Preferences.AgentKitAgentsMD ||
-		oldPrefs.AgentKitSkillsDir != v.Preferences.AgentKitSkillsDir
+		oldPrefs.ProjectMountMode != v.Preferences.ProjectMountMode
 	oldEgress := oldPrefs.EgressInterface
 	newEgress := v.Preferences.EgressInterface
 	if newEgress != "" && newEgress != oldEgress {

@@ -266,20 +266,3 @@ printf 'pwd=%s cflag=%s\n' "$PWD" "$cflag" > "$out"
 		t.Fatalf("expected %q, got:\n%s", expectedLine, string(relOut))
 	}
 }
-
-func TestAgentKitRejectsFIFOWithoutBlocking(t *testing.T) {
-	skillsDir := t.TempDir()
-	fifoSkill := filepath.Join(skillsDir, "fifo-skill")
-	if err := os.MkdirAll(fifoSkill, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fifoSkill, "SKILL.md"), []byte("# fifo\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(filepath.Join(fifoSkill, "pipe"), 0600); err != nil {
-		t.Fatalf("mkfifo failed: %v", err)
-	}
-	if _, _, ok := resolvePortableHostSkill(fifoSkill, skillsDir); ok {
-		t.Fatal("skill containing FIFO must be rejected without blocking")
-	}
-}

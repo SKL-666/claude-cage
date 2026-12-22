@@ -58,9 +58,6 @@ func guestAudioInputScript() string {
 //go:embed guest-memory.sh
 var guestMemory string
 
-//go:embed guest-agent-kit-sync.py
-var guestAgentKitSync string
-
 //go:embed route-a-dispatch.sh
 var routeADispatch string
 
@@ -72,7 +69,6 @@ var guestSetClaudeMode string
 
 func routeAHelpersScript() string {
 	return "\nsudo install -d -m 0755 /usr/local/libexec /usr/local/bin\n" +
-		"sudo tee /usr/local/libexec/sync-agent-kit >/dev/null <<'AGENT_KIT_SYNC'\n" + guestAgentKitSync + "\nAGENT_KIT_SYNC\nsudo chmod 0755 /usr/local/libexec/sync-agent-kit\n" +
 		"sudo tee /usr/local/libexec/set-claude-mode >/dev/null <<'SET_CLAUDE_MODE'\n" + guestSetClaudeMode + "\nSET_CLAUDE_MODE\nsudo chmod 0755 /usr/local/libexec/set-claude-mode\n" +
 		"sudo tee /usr/local/bin/agent-dispatch >/dev/null <<'ROUTE_A_DISPATCH'\n" + routeADispatch + "\nROUTE_A_DISPATCH\nsudo chmod 0755 /usr/local/bin/agent-dispatch\n" +
 		"sudo tee /usr/local/libexec/install-chrome >/dev/null <<'INSTALL_CHROME_HELPER'\n" + guestInstallChrome + "\nINSTALL_CHROME_HELPER\nsudo chmod 0755 /usr/local/libexec/install-chrome\n"

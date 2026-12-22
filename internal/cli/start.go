@@ -293,9 +293,6 @@ func sharesDiffer(inst *vm.Instance, want []vm.Mount) bool {
 		strip := func(ms []vm.Mount) []vm.Mount {
 			out := make([]vm.Mount, 0, len(ms))
 			for _, m := range ms {
-				if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
-					continue
-				}
 				m.SSHFS = nil
 				out = append(out, m)
 			}

@@ -84,7 +84,7 @@ func TestUnifiedDependencyTreeNoPrivateShadowing(t *testing.T) {
 	}
 }
 
-func TestInspectVMLayoutAcceptsVirtioFSOnVZWithReadOnlyAgentKit(t *testing.T) {
+func TestInspectVMLayoutAcceptsVirtioFSOnVZAndRejectsExtraHostMounts(t *testing.T) {
 	s := testServer(t)
 	if err := os.MkdirAll(s.environmentDir(), 0700); err != nil {
 		t.Fatal(err)
@@ -93,35 +93,12 @@ func TestInspectVMLayoutAcceptsVirtioFSOnVZWithReadOnlyAgentKit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
-	sharedDir := filepath.Join(root, "agent-kit", "shared")
-	skillsDir := filepath.Join(root, "skills")
-	if err := os.MkdirAll(sharedDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(skillsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	agentsMD := filepath.Join(sharedDir, "AGENTS.md")
-	if err := os.WriteFile(agentsMD, []byte("# shared\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	wb := `{"enable_agent_kit_mount":true,"agent_kit_agents_md":"` + filepath.ToSlash(agentsMD) + `","agent_kit_skills_dir":"` + filepath.ToSlash(skillsDir) + `"}`
-	if err := os.WriteFile(filepath.Join(s.profile, "workbench.json"), []byte(wb), 0600); err != nil {
-		t.Fatal(err)
-	}
-	roMounts := cage.ResolveAgentKitMounts(s.profile)
-	if len(roMounts) != 2 {
-		t.Fatalf("expected 2 staged agent-kit mounts, got %+v", roMounts)
-	}
 	instDir := filepath.Join(s.profile, "state", "lima", cage.InstanceName(s.profile, workspace))
 	if err := os.MkdirAll(instDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	limaYAML := "vmType: vz\nmountType: virtiofs\nmounts:\n" +
-		"  - location: " + workspace + "\n    mountPoint: " + guestPath(workspace) + "\n    writable: true\n" +
-		"  - location: " + roMounts[0].Location + "\n    mountPoint: " + roMounts[0].MountPoint + "\n    writable: false\n" +
-		"  - location: " + roMounts[1].Location + "\n    mountPoint: " + roMounts[1].MountPoint + "\n    writable: false\n"
+		"  - location: " + workspace + "\n    mountPoint: " + guestPath(workspace) + "\n    writable: true\n"
 	if err := os.WriteFile(filepath.Join(instDir, "lima.yaml"), []byte(limaYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -129,12 +106,13 @@ func TestInspectVMLayoutAcceptsVirtioFSOnVZWithReadOnlyAgentKit(t *testing.T) {
 	if !shares || !netOK {
 		t.Fatalf("inspectVMLayout() = (%t, %t), want (true, true)", shares, netOK)
 	}
-	// Writable agent-kit mount MUST be rejected!
-	badYAML := strings.Replace(limaYAML, "mountPoint: "+cage.GuestAgentKitMountPoint+"\n    writable: false", "mountPoint: "+cage.GuestAgentKitMountPoint+"\n    writable: true", 1)
+	// Any extra host mount (even read-only) MUST be rejected by inspectVMLayout.
+	extraDir := t.TempDir()
+	badYAML := limaYAML + "  - location: " + extraDir + "\n    mountPoint: /mnt/extra-host-dir\n    writable: false\n"
 	if err := os.WriteFile(filepath.Join(instDir, "lima.yaml"), []byte(badYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if shares, _ := s.inspectVMLayout(); shares {
-		t.Fatal("writable agent-kit mount must be rejected by inspectVMLayout")
+		t.Fatal("extra host mount must be rejected by inspectVMLayout")
 	}
 }

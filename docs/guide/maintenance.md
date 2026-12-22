@@ -93,9 +93,9 @@ macOS 自动安装要求相同发布者的 Developer ID 签名与 Apple 验证�
 
 ### 路线 A 定制版维护说明
 
-- **需要重启环境/代理核心的偏好项**：切换 `enable_guest_browser`、`project_mount_mode`、`enable_agent_kit_mount` / `agent_kit_agents_md` / `agent_kit_skills_dir` 会触发环境重启并刷新挂载；切换 `trusted_utun_interfaces` 或 `local_upstream_proxy` 会触发代理核心重新绑定。`claude_default_mode` 显示配置值与实际生效值（空值一律归一为 `acceptEdits`）。
+- **需要重启环境/代理核心的偏好项**：切换 `enable_guest_browser` 或 `project_mount_mode` 会触发环境重启并刷新挂载；切换 `trusted_utun_interfaces` 或 `local_upstream_proxy` 会触发代理核心重新绑定。`claude_default_mode` 显示配置值与实际生效值（空值一律归一为 `acceptEdits`）。
 - **磁盘满（ENOSPC）恢复**：默认 `cage prune` 仅清理可再生缓存（保留已停止容器、命名卷和日志）；需显式传入 `--containers`、`--volumes`、`--logs`。若虚拟盘完全写满导致 SSH 无法连接，请在宿主机停机后使用 `limactl` 扩容或重建磁盘恢复。
-- **卸载与旧客机配置撤销**：卸载应用仅移除程序文件，保留个人配置与虚拟盘；如需彻底撤销客机内已有权限策略或共享软链，请在停机或重装前先在客机内清理 `/etc/claude-code/managed-settings.json` 及受管的 `AGENTS.md` / `skills` 软链。
+- **卸载与旧客机配置撤销**：卸载应用仅移除程序文件，保留个人配置与虚拟盘；如需彻底撤销客机内已有权限策略，请在停机或重装前先在客机内清理 `/etc/claude-code/managed-settings.json`。
 
 Windows 自动安装失败时，会先核对原程序是否完整；原程序完整时直接重新打开，已经替换且新版无法就绪时尝试恢复原程序。恢复会保留项目的最新内容、账户、配置、登录凭据和持久磁盘。若个人文件的迁移或恢复尚未完成，程序会保留备份与事务回执并停止自动启动；此时不要删除这些材料或重复覆盖安装。
 
