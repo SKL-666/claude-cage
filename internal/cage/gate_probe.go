@@ -731,10 +731,27 @@ func queryExitIPServiceTimed(ctx context.Context, client *http.Client, service e
 		text = traceIP(string(body))
 	}
 	ip, err := netip.ParseAddr(text)
-	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+	if err != nil || !isPublicRoutableIPv4(ip) {
 		return "", snapshot(), errors.New("出口检测结果不是有效公网 IPv4 地址")
 	}
 	return ip.String(), snapshot(), nil
+}
+
+var (
+	cgnatIPv4Prefix     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkIPv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+func isPublicRoutableIPv4(ip netip.Addr) bool {
+	return ip.Is4() &&
+		ip.IsGlobalUnicast() &&
+		!ip.IsPrivate() &&
+		!ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsMulticast() &&
+		!ip.IsUnspecified() &&
+		!cgnatIPv4Prefix.Contains(ip) &&
+		!benchmarkIPv4Prefix.Contains(ip)
 }
 
 // traceIP returns the value of the single "ip=" line, or "" when the line is

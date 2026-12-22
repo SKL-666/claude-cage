@@ -221,9 +221,18 @@ def run_best_effort(cmd):
 
 run(["mount", "--make-rprivate", "/"])
 
-ancestors_file = scope_dir / "ancestors.json"
-if ancestors_file.is_file():
-    ancestors = json.loads(ancestors_file.read_text(encoding="utf-8"))
+scope_json_file = scope_dir / "scope.json"
+scope_snapshot = None
+if scope_json_file.is_file():
+    scope_snapshot = json.loads(scope_json_file.read_text(encoding="utf-8"))
+
+if scope_snapshot is not None:
+    ancestors = scope_snapshot.get("ancestors") or []
+else:
+    ancestors_file = scope_dir / "ancestors.json"
+    ancestors = json.loads(ancestors_file.read_text(encoding="utf-8")) if ancestors_file.is_file() else []
+
+if ancestors:
     for vidx, view in enumerate(ancestors):
         mp = view.get("mount", "")
         allows = [a for a in view.get("allow", []) if a]
@@ -247,24 +256,81 @@ if ancestors_file.is_file():
         run(["mount", "-o", "remount,ro", mp])
         run_best_effort(["rm", "-rf", stage])
 
-mask_file = scope_dir / "mask-paths"
-if mask_file.is_file():
-    for line in mask_file.read_text(encoding="utf-8").splitlines():
-        mp = line.strip()
-        if not mp or not os.path.isdir(mp):
-            continue
-        run_best_effort(["umount", "-l", mp])
-        run(["mount", "-t", "tmpfs", "-o", "ro,size=4k,mode=0000", "tmpfs", mp])
+if scope_snapshot is not None:
+    mask_lines = [str(m).strip() for m in (scope_snapshot.get("masks") or [])]
+else:
+    mask_file = scope_dir / "mask-paths"
+    mask_lines = [line.strip() for line in mask_file.read_text(encoding="utf-8").splitlines()] if mask_file.is_file() else []
 
-project_file = scope_dir / "project"
-if project_file.is_file():
-    proj = project_file.read_text(encoding="utf-8").strip()
-    if proj and os.path.isdir(proj):
+for mp in mask_lines:
+    if not mp or not os.path.isdir(mp):
+        continue
+    run_best_effort(["umount", "-l", mp])
+    run(["mount", "-t", "tmpfs", "-o", "ro,size=4k,mode=0000", "tmpfs", mp])
+
+active_proj = guest_home
+scope_matched = True
+if scope_snapshot is not None:
+    proj = str(scope_snapshot.get("project") or "").strip()
+    desired_scope = str(scope_snapshot.get("scope") or "").strip()
+else:
+    project_file = scope_dir / "project"
+    proj = project_file.read_text(encoding="utf-8").strip() if project_file.is_file() else ""
+    desired_scope_file = scope_dir / "desired.scope"
+    desired_scope = desired_scope_file.read_text(encoding="utf-8").strip() if desired_scope_file.is_file() else ""
+
+def is_on_shared_mount(path):
+    try:
+        real = os.path.realpath(path)
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    best_mp = None
+    best_fs = ""
+    for line in mountinfo.splitlines():
+        parts = line.split(" - ", 1)
+        if len(parts) != 2:
+            continue
+        left = parts[0].split()
+        right = parts[1].split()
+        if len(left) < 5 or not right:
+            continue
+        mp = left[4].replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+        fstype = right[0]
+        if mp == "/" or real == mp or real.startswith(mp.rstrip("/") + "/"):
+            if best_mp is None or len(mp) > len(best_mp):
+                best_mp = mp
+                best_fs = fstype
+    if not best_mp or best_mp == "/":
+        return False
+    return best_fs in ("virtiofs", "fuse.sshfs", "9p") or best_fs.startswith("fuse.")
+
+if proj:
+    if os.path.isdir(proj) and is_on_shared_mount(proj):
         os.chdir(proj)
+        active_proj = proj
     else:
-        os.chdir(guest_home)
+        def _clear_atomic(path):
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text("", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        _clear_atomic(scope_dir / "active.scope")
+        _clear_atomic(scope_dir / "active.project")
+        sys.stderr.write(f"ERROR: project directory {proj} is missing or not on a shared mount; refusing to start web-workbench in guest home\n")
+        sys.exit(76)
 else:
     os.chdir(guest_home)
+
+def write_atomic(path, content):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+active_scope = desired_scope if (scope_matched and desired_scope) else ""
+write_atomic(scope_dir / "active.scope", (active_scope + "\n") if active_scope else "")
+write_atomic(scope_dir / "active.project", (active_proj + "\n") if active_proj else "")
 
 env = dict(os.environ)
 env["HOME"] = guest_home

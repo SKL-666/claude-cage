@@ -809,3 +809,34 @@ func TestDiagnosticProbeReasonAnd503Contract(t *testing.T) {
 		t.Fatalf("unexpected 503 payload: status=%d payload=%+v", resp.StatusCode, payload)
 	}
 }
+
+func TestQueryExitIPRejectsCGNATAndPollutedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"cgnat-low", "100.64.0.1\n", ""},
+		{"cgnat-high", "100.127.255.254\n", ""},
+		{"benchmark-fakeip", "198.18.0.42\n", ""},
+		{"captcha-html", "<html>Verify you are human</html>8.8.8.8", ""},
+		{"valid-public", "8.8.8.8\n", "8.8.8.8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			ip, err := queryExitIP(context.Background(), srv.Client(), srv.URL)
+			if tc.want == "" {
+				if err == nil || ip != "" {
+					t.Fatalf("expected %q rejected, got ip=%q err=%v", tc.body, ip, err)
+				}
+				return
+			}
+			if err != nil || ip != tc.want {
+				t.Fatalf("expected %q accepted as %q, got ip=%q err=%v", tc.body, tc.want, ip, err)
+			}
+		})
+	}
+}

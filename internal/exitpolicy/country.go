@@ -13,7 +13,35 @@ import (
 //go:embed data/mainland-ipv4.txt
 var mainlandIPv4 string
 
-var mainlandPrefixes, mainlandListError = parseMainlandPrefixes(mainlandIPv4)
+var (
+	mainlandPrefixes, mainlandListError = parseMainlandPrefixes(mainlandIPv4)
+	cgnatIPv4Prefix                     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkIPv4Prefix                 = netip.MustParsePrefix("198.18.0.0/15")
+	unsupportedExitCountries            = map[string]bool{
+		"AF": true,
+		"BY": true,
+		"CN": true,
+		"CU": true,
+		"HK": true,
+		"IR": true,
+		"KP": true,
+		"MO": true,
+		"RU": true,
+		"SY": true,
+	}
+)
+
+func isPublicIPv4(address netip.Addr) bool {
+	return address.Is4() &&
+		address.IsGlobalUnicast() &&
+		!address.IsPrivate() &&
+		!address.IsLoopback() &&
+		!address.IsLinkLocalUnicast() &&
+		!address.IsMulticast() &&
+		!address.IsUnspecified() &&
+		!cgnatIPv4Prefix.Contains(address) &&
+		!benchmarkIPv4Prefix.Contains(address)
+}
 
 func parseMainlandPrefixes(data string) ([]netip.Prefix, error) {
 	var prefixes []netip.Prefix
@@ -35,7 +63,7 @@ func parseMainlandPrefixes(data string) ([]netip.Prefix, error) {
 // a non-mainland exit and still requires matching country evidence.
 func CheckExitCountry(ip string, location *Location) (State, string) {
 	address, err := netip.ParseAddr(ip)
-	if err != nil || !address.Is4() || !address.IsGlobalUnicast() || address.IsPrivate() {
+	if err != nil || !isPublicIPv4(address) {
 		return Unknown, "尚未取得有效的检测出口"
 	}
 	if mainlandListError != nil {
@@ -55,6 +83,9 @@ func CheckExitCountry(ip string, location *Location) (State, string) {
 	}
 	if country == "CN" {
 		return Failed, "检测出口位于中国大陆，Cage 禁止使用大陆出口，外网保持关闭"
+	}
+	if unsupportedExitCountries[country] {
+		return Failed, fmt.Sprintf("检测出口位于不支持的地区（%s），外网保持关闭", country)
 	}
 	return Passed, "检测出口未命中大陆网段，国家或地区信息符合非大陆出口要求"
 }

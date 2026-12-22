@@ -33,7 +33,7 @@ var (
 		regexp.MustCompile(`\bosascript\b`),
 		regexp.MustCompile(`(?i)\bcua-driver\b`),
 		regexp.MustCompile(`\bpbcopy\b`),
-		regexp.MustCompile(`\bsecurity\b`),
+		regexp.MustCompile(`(?:/usr/bin/security\b|\bsecurity\s+(?:find|add|delete|dump|unlock|lock|create|list|show|import|export)(?:-(?:generic-password|internet-password|keychain|keychains|certificates|identity|cms|db))?\b)`),
 	}
 	skillTextExtensions = map[string]bool{
 		".md": true, ".txt": true, ".json": true, ".yaml": true, ".yml": true,
@@ -203,74 +203,147 @@ func resolveAgentKitSources(profile string) agentKitSources {
 	return src
 }
 
-func isPortableHostSkill(skillDir, skillsRoot string) bool {
-	if hostOnlySkillNames[strings.ToLower(filepath.Base(skillDir))] {
+func isIgnoredSkillDirName(name string) bool {
+	switch strings.ToLower(name) {
+	case ".git", "node_modules", "__pycache__":
+		return true
+	default:
 		return false
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(skillsRoot)
+}
+
+func isRejectedSkillTarget(target, resolvedRoot string) bool {
+	rel, err := filepath.Rel(resolvedRoot, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if hostOnlySkillNames[strings.ToLower(parts[0])] {
+		return true
+	}
+	for _, p := range parts {
+		if isIgnoredSkillDirName(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeSkillTextFile(path string, names ...string) bool {
+	checkText := false
+	for _, n := range names {
+		if secretFileNames[strings.ToLower(n)] {
+			return false
+		}
+		ext := strings.ToLower(filepath.Ext(n))
+		if ext == "" || skillTextExtensions[ext] {
+			checkText = true
+		}
+	}
+	if !checkText {
+		return true
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	resolvedSkill, err := filepath.EvalSymlinks(skillDir)
+	buf := make([]byte, maxSkillScanBytes)
+	n, _ := io.ReadFull(f, buf)
+	_ = f.Close()
+	data := buf[:n]
+	if bytes.IndexByte(data, 0) >= 0 {
+		return true
+	}
+	for _, pat := range hostPathPatterns {
+		if pat.Match(data) {
+			return false
+		}
+	}
+	return true
+}
+
+func scanSkillDir(dir, resolvedRoot string, visited map[string]bool) bool {
+	if visited[dir] || len(visited) > 32 {
+		return false
+	}
+	visited[dir] = true
+	defer delete(visited, dir)
+
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false
 	}
 	sep := string(filepath.Separator)
-	if resolvedSkill != resolvedRoot && !strings.HasPrefix(resolvedSkill, resolvedRoot+sep) {
-		return false
-	}
-	if info, err := os.Stat(filepath.Join(resolvedSkill, "SKILL.md")); err != nil || info.IsDir() {
-		return false
-	}
-	portable := true
-	_ = filepath.WalkDir(resolvedSkill, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			portable = false
-			return fs.SkipAll
-		}
+	for _, d := range entries {
 		name := d.Name()
 		if secretFileNames[strings.ToLower(name)] {
-			portable = false
-			return fs.SkipAll
+			return false
 		}
+		path := filepath.Join(dir, name)
 		if d.Type()&os.ModeSymlink != 0 {
 			target, err := filepath.EvalSymlinks(path)
-			if err != nil || (target != resolvedRoot && !strings.HasPrefix(target, resolvedRoot+sep)) {
-				portable = false
-				return fs.SkipAll
+			if err != nil || !strings.HasPrefix(target, resolvedRoot+sep) || isRejectedSkillTarget(target, resolvedRoot) {
+				return false
 			}
-			return nil
+			info, err := os.Stat(target)
+			if err != nil {
+				return false
+			}
+			if info.IsDir() {
+				if !scanSkillDir(target, resolvedRoot, visited) {
+					return false
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() || !isSafeSkillTextFile(target, name, filepath.Base(target)) {
+				return false
+			}
+			continue
 		}
 		if d.IsDir() {
-			if name == ".git" || name == "node_modules" || name == "__pycache__" {
-				return filepath.SkipDir
+			if isIgnoredSkillDirName(name) {
+				continue
 			}
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext != "" && !skillTextExtensions[ext] {
-			return nil
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		buf := make([]byte, maxSkillScanBytes)
-		n, _ := io.ReadFull(f, buf)
-		_ = f.Close()
-		data := buf[:n]
-		if bytes.IndexByte(data, 0) >= 0 {
-			return nil
-		}
-		for _, pat := range hostPathPatterns {
-			if pat.Match(data) {
-				portable = false
-				return fs.SkipAll
+			if !scanSkillDir(path, resolvedRoot, visited) {
+				return false
 			}
+			continue
 		}
-		return nil
-	})
-	return portable
+		if !d.Type().IsRegular() || !isSafeSkillTextFile(path, name) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolvePortableHostSkill(skillDir, skillsRoot string) (resolvedSkill, resolvedRoot string, ok bool) {
+	if hostOnlySkillNames[strings.ToLower(filepath.Base(skillDir))] {
+		return "", "", false
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(skillsRoot)
+	if err != nil {
+		return "", "", false
+	}
+	resolvedSkill, err = filepath.EvalSymlinks(skillDir)
+	if err != nil {
+		return "", "", false
+	}
+	sep := string(filepath.Separator)
+	if !strings.HasPrefix(resolvedSkill, resolvedRoot+sep) || isRejectedSkillTarget(resolvedSkill, resolvedRoot) {
+		return "", "", false
+	}
+	skillMD := filepath.Join(resolvedSkill, "SKILL.md")
+	resolvedMD, err := filepath.EvalSymlinks(skillMD)
+	if err != nil || !strings.HasPrefix(resolvedMD, resolvedRoot+sep) {
+		return "", "", false
+	}
+	if info, err := os.Stat(resolvedMD); err != nil || !info.Mode().IsRegular() {
+		return "", "", false
+	}
+	if !scanSkillDir(resolvedSkill, resolvedRoot, map[string]bool{}) {
+		return "", "", false
+	}
+	return resolvedSkill, resolvedRoot, true
 }
 
 func copyRegularFileRO(src, dst string) error {
@@ -293,28 +366,65 @@ func copyRegularFileRO(src, dst string) error {
 	return out.Close()
 }
 
-func copySkillDirRO(srcDir, dstDir string) error {
-	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
+func copySkillDirRO(srcDir, dstDir, resolvedRoot string, visited map[string]bool) error {
+	if visited[srcDir] || len(visited) > 32 {
+		return fs.ErrInvalid
+	}
+	visited[srcDir] = true
+	defer delete(visited, srcDir)
+
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	sep := string(filepath.Separator)
+	for _, d := range entries {
 		name := d.Name()
-		if d.IsDir() && (name == ".git" || name == "node_modules" || name == "__pycache__") {
-			return filepath.SkipDir
+		srcPath := filepath.Join(srcDir, name)
+		dstPath := filepath.Join(dstDir, name)
+		if d.Type()&os.ModeSymlink != 0 {
+			target, err := filepath.EvalSymlinks(srcPath)
+			if err != nil || !strings.HasPrefix(target, resolvedRoot+sep) || isRejectedSkillTarget(target, resolvedRoot) {
+				return fs.ErrPermission
+			}
+			info, err := os.Stat(target)
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if err := copySkillDirRO(target, dstPath, resolvedRoot, visited); err != nil {
+					return err
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				return fs.ErrInvalid
+			}
+			if err := copyRegularFileRO(target, dstPath); err != nil {
+				return err
+			}
+			continue
 		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil {
+		if d.IsDir() {
+			if isIgnoredSkillDirName(name) {
+				continue
+			}
+			if err := copySkillDirRO(srcPath, dstPath, resolvedRoot, visited); err != nil {
+				return err
+			}
+			continue
+		}
+		if !d.Type().IsRegular() {
+			return fs.ErrInvalid
+		}
+		if err := copyRegularFileRO(srcPath, dstPath); err != nil {
 			return err
 		}
-		target := filepath.Join(dstDir, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0755)
-		}
-		return copyRegularFileRO(path, target)
-	})
+	}
+	return nil
 }
 
 func agentKitStageDir(profile string) string {
@@ -363,14 +473,19 @@ func PrepareAgentKitStage(profile string) ([]ReadOnlyHostMount, error) {
 		if err == nil {
 			for _, entry := range entries {
 				name := entry.Name()
-				if strings.HasPrefix(name, ".") || !entry.IsDir() {
+				if strings.HasPrefix(name, ".") {
 					continue
 				}
 				srcSkill := filepath.Join(src.skillsDir, name)
-				if !isPortableHostSkill(srcSkill, src.skillsDir) {
+				info, statErr := os.Stat(srcSkill)
+				if statErr != nil || !info.IsDir() {
 					continue
 				}
-				if err := copySkillDirRO(srcSkill, filepath.Join(skillsStage, name)); err != nil {
+				resolvedSkill, resolvedRoot, ok := resolvePortableHostSkill(srcSkill, src.skillsDir)
+				if !ok {
+					continue
+				}
+				if err := copySkillDirRO(resolvedSkill, filepath.Join(skillsStage, name), resolvedRoot, map[string]bool{}); err != nil {
 					_ = os.RemoveAll(tmpRoot)
 					return nil, err
 				}

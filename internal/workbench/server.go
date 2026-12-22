@@ -854,6 +854,11 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	// saved with it do. Without it a restored switch is written back while
 	// the environment keeps running with the other setting.
 	v.Config.TLSClientHelloSplit = v.Preferences.TLSClientHelloSplit
+	v.Config.ExitPolicy = v.Config.ExitPolicy.Normalized()
+	if err := v.Config.Validate(); err != nil {
+		requestError(w, fmt.Errorf("历史配置已不再符合当前安全要求，无法恢复：%w", err))
+		return
+	}
 	s.launchRequest(w, r, "restore", func() error {
 		if err := s.apply(v, false); err != nil {
 			return err

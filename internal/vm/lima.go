@@ -899,37 +899,7 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 		if stageErr != nil {
 			return stageErr
 		}
-		merged := make([]Mount, 0, len(existing.Mounts)+len(roMounts))
-		hadAgentKit := false
-		for _, m := range existing.Mounts {
-			if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
-				hadAgentKit = true
-				continue
-			}
-			merged = append(merged, m)
-		}
-		useVirtioFS := runtime.GOOS == "darwin" && existing.VMType == limatype.VZ && cage.ProjectMountMode(profile) != ReverseSSHFS
-		if useVirtioFS {
-			for i := range merged {
-				merged[i].SSHFS = nil
-			}
-		}
-		for _, ro := range roMounts {
-			m := Mount{Location: ro.Location, MountPoint: ro.MountPoint, Writable: false}
-			if !useVirtioFS {
-				m.SSHFS = &SSHFS{SFTPDriver: "builtin"}
-			}
-			merged = append(merged, m)
-		}
-		if len(roMounts) > 0 || hadAgentKit {
-			settings.Mounts = &merged
-		}
-		if (len(roMounts) > 0 && useVirtioFS) || (runtime.GOOS == "darwin" && existing.VMType == limatype.VZ && cage.ProjectMountMode(profile) == VirtioFS) {
-			mt := VirtioFS
-			vt := limatype.VZ
-			settings.MountType = &mt
-			settings.VMType = &vt
-		}
+		reconcileStartMountSettings(existing, roMounts, cage.ProjectMountMode(profile), runtime.GOOS, &settings)
 	}
 	if err := l.Edit(ctx, name, settings); err != nil {
 		return err
@@ -970,6 +940,74 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 		err := instance.StartWithPaths(ctx, inst, false, progress, "", guestAgent)
 		return vmStartError(err, inst, started)
 	})
+}
+
+func reconcileStartMountSettings(existing *Instance, roMounts []cage.ReadOnlyHostMount, mountMode, goos string, settings *Settings) {
+	merged := make([]Mount, 0, len(existing.Mounts)+len(roMounts))
+	hadAgentKit := false
+	for _, m := range existing.Mounts {
+		if m.MountPoint == cage.GuestAgentKitMountPoint || m.MountPoint == cage.GuestSkillsMountPoint {
+			hadAgentKit = true
+			continue
+		}
+		merged = append(merged, m)
+	}
+	hasReadonlyNames := false
+	for _, m := range merged {
+		if m.SSHFS != nil && len(m.SSHFS.ReadonlyNames) > 0 {
+			hasReadonlyNames = true
+			break
+		}
+	}
+	useVirtioFS := goos == "darwin" && existing.VMType == limatype.VZ && mountMode != ReverseSSHFS && !hasReadonlyNames
+	mountsChanged := len(roMounts) > 0 || hadAgentKit
+	if useVirtioFS {
+		for i := range merged {
+			if merged[i].SSHFS != nil {
+				merged[i].SSHFS = nil
+				mountsChanged = true
+			}
+		}
+		for _, ro := range roMounts {
+			merged = append(merged, Mount{Location: ro.Location, MountPoint: ro.MountPoint, Writable: false})
+		}
+		if existing.MountType != VirtioFS || mountsChanged {
+			mt := VirtioFS
+			vt := limatype.VZ
+			settings.Mounts = &merged
+			settings.MountType = &mt
+			settings.VMType = &vt
+		}
+		return
+	}
+	for i := range merged {
+		if merged[i].SSHFS == nil {
+			merged[i].SSHFS = &SSHFS{SFTPDriver: "builtin"}
+			mountsChanged = true
+		} else if merged[i].SSHFS.SFTPDriver != "builtin" {
+			copied := *merged[i].SSHFS
+			copied.SFTPDriver = "builtin"
+			merged[i].SSHFS = &copied
+			mountsChanged = true
+		}
+	}
+	for _, ro := range roMounts {
+		merged = append(merged, Mount{
+			Location:   ro.Location,
+			MountPoint: ro.MountPoint,
+			Writable:   false,
+			SSHFS:      &SSHFS{SFTPDriver: "builtin"},
+		})
+	}
+	if existing.MountType == VirtioFS || (mountMode == ReverseSSHFS && existing.MountType != ReverseSSHFS && len(merged) > 0) {
+		mt := ReverseSSHFS
+		settings.MountType = &mt
+		settings.Mounts = &merged
+		return
+	}
+	if mountsChanged {
+		settings.Mounts = &merged
+	}
 }
 
 func (l *Lima) Stop(ctx context.Context, name string) error {

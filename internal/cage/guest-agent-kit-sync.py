@@ -11,6 +11,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 DEFAULT_AGENT_KIT_DIR = Path("/mnt/host-agent-kit/shared")
@@ -25,7 +26,10 @@ HOST_PATH_PATTERNS = (
     re.compile(r"\bosascript\b"),
     re.compile(r"\bcua-driver\b", re.IGNORECASE),
     re.compile(r"\bpbcopy\b"),
-    re.compile(r"\bsecurity\b"),
+    re.compile(
+        r"(?:/usr/bin/security\b|\bsecurity\s+(?:find|add|delete|dump|unlock|lock|create|list|show|import|export)"
+        r"(?:-(?:generic-password|internet-password|keychain|keychains|certificates|identity|cms|db))?\b)"
+    ),
 )
 TEXT_EXTENSIONS = {
     ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh",
@@ -40,49 +44,109 @@ MANAGED_SKILLS_PREFIX = str(DEFAULT_SKILLS_DIR) + os.sep
 MAX_SCAN_BYTES = 256 * 1024
 
 
-def is_within(child: Path, root: Path) -> bool:
+def is_within(child: Path, root: Path, allow_equal: bool = True) -> bool:
     try:
-        child.resolve(strict=True).relative_to(root.resolve(strict=True))
-        return True
+        rel = child.resolve(strict=True).relative_to(root.resolve(strict=True))
+        return allow_equal or rel != Path(".")
     except (OSError, ValueError):
         return False
+
+
+def _is_rejected_target(target: Path, resolved_root: Path) -> bool:
+    try:
+        rel = target.relative_to(resolved_root)
+    except ValueError:
+        return True
+    if not rel.parts:
+        return True
+    if rel.parts[0].lower() in HOST_ONLY_SKILL_NAMES:
+        return True
+    return any(part.lower() in (".git", "node_modules", "__pycache__") for part in rel.parts)
+
+
+def _scan_text_file(fp: Path, *names: str) -> tuple[bool, str]:
+    check_text = False
+    for n in names:
+        if n.lower() in SECRET_FILE_NAMES:
+            return True, f"secret-like file rejected: {n}"
+        ext = Path(n).suffix.lower()
+        if ext == "" or ext in TEXT_EXTENSIONS:
+            check_text = True
+    if not check_text:
+        return False, ""
+    try:
+        raw = fp.read_bytes()[:MAX_SCAN_BYTES]
+        if b"\x00" in raw:
+            return False, ""
+        text = raw.decode("utf-8", errors="ignore")
+    except OSError:
+        return True, f"unreadable skill file: {fp.name}"
+    for pat in HOST_PATH_PATTERNS:
+        if pat.search(text):
+            return True, f"host-specific reference matched in {names[0]}"
+    return False, ""
+
+
+def _scan_skill_dir(cur: Path, resolved_root: Path, visited: set[Path]) -> tuple[bool, str]:
+    if cur in visited or len(visited) > 32:
+        return True, f"symlink cycle detected: {cur.name}"
+    visited.add(cur)
+    try:
+        for p in cur.iterdir():
+            name = p.name
+            if name.lower() in SECRET_FILE_NAMES:
+                return True, f"secret-like file rejected: {name}"
+            try:
+                lst = os.lstat(p)
+            except OSError:
+                return True, f"unreadable entry: {name}"
+            if stat.S_ISLNK(lst.st_mode):
+                try:
+                    target = p.resolve(strict=True)
+                    st = os.stat(target)
+                except OSError:
+                    return True, f"broken symlink: {name}"
+                if _is_rejected_target(target, resolved_root):
+                    return True, f"internal symlink escapes or targets excluded skill: {name}"
+                if stat.S_ISDIR(st.st_mode):
+                    skip, reason = _scan_skill_dir(target, resolved_root, visited)
+                    if skip:
+                        return True, reason
+                elif stat.S_ISREG(st.st_mode):
+                    skip, reason = _scan_text_file(target, name, target.name)
+                    if skip:
+                        return True, reason
+                else:
+                    return True, f"non-regular special file rejected: {name}"
+                continue
+            if stat.S_ISDIR(lst.st_mode):
+                if name.lower() in (".git", "node_modules", "__pycache__"):
+                    continue
+                skip, reason = _scan_skill_dir(p, resolved_root, visited)
+                if skip:
+                    return True, reason
+            elif stat.S_ISREG(lst.st_mode):
+                skip, reason = _scan_text_file(p, name)
+                if skip:
+                    return True, reason
+            else:
+                return True, f"non-regular special file rejected: {name}"
+    finally:
+        visited.discard(cur)
+    return False, ""
 
 
 def skill_is_host_only(skill_dir: Path, skills_root: Path) -> tuple[bool, str]:
     name = skill_dir.name.lower()
     if name in HOST_ONLY_SKILL_NAMES:
         return True, f"excluded host-only skill: {skill_dir.name}"
-    if not is_within(skill_dir, skills_root):
+    if not is_within(skill_dir, skills_root, allow_equal=False):
         return True, f"symlink escapes skills root: {skill_dir.name}"
     resolved_root = skills_root.resolve(strict=True)
-    for current_root, dirs, files in os.walk(skill_dir, followlinks=False):
-        cur = Path(current_root)
-        # Check symlinks BEFORE pruning hidden/dependency dirs so no escape slips through.
-        for entry in list(dirs) + list(files):
-            p = cur / entry
-            if p.is_symlink():
-                try:
-                    p.resolve(strict=True).relative_to(resolved_root)
-                except (OSError, ValueError):
-                    return True, f"internal symlink escapes skills root: {p.name}"
-        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__")]
-        for fname in files:
-            if fname.lower() in SECRET_FILE_NAMES:
-                return True, f"secret-like file rejected: {fname}"
-            fp = cur / fname
-            if fp.suffix and fp.suffix.lower() not in TEXT_EXTENSIONS:
-                continue
-            try:
-                raw = fp.read_bytes()[:MAX_SCAN_BYTES]
-                if b"\x00" in raw:
-                    continue
-                text = raw.decode("utf-8", errors="ignore")
-            except OSError:
-                continue
-            for pat in HOST_PATH_PATTERNS:
-                if pat.search(text):
-                    return True, f"host-specific reference matched in {fname}"
-    return False, ""
+    resolved_skill = skill_dir.resolve(strict=True)
+    if _is_rejected_target(resolved_skill, resolved_root):
+        return True, f"excluded host-only skill target: {skill_dir.name}"
+    return _scan_skill_dir(resolved_skill, resolved_root, set())
 
 
 def _is_managed_target(raw_target: str, prefixes: tuple[str, ...]) -> bool:

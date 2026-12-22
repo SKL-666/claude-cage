@@ -629,11 +629,15 @@ func TestProxyInterfaceRebindInvalidatesBindingCheck(t *testing.T) {
 	}
 	calls, release := stubCountedPhysicalInterface(t, "en0")
 	close(release)
-	prevValidate, prevStart := validateProxyCore, startProxyCore
-	t.Cleanup(func() { validateProxyCore, startProxyCore = prevValidate, prevStart })
+	prevValidate, prevStart, prevFlush := validateProxyCore, startProxyCore, flushProxyNetworkState
+	t.Cleanup(func() {
+		validateProxyCore, startProxyCore, flushProxyNetworkState = prevValidate, prevStart, prevFlush
+	})
 	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
 	// Leave config.yaml untouched so only the rebind itself drops the pass.
 	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	var flushes atomic.Int32
+	flushProxyNetworkState = func(context.Context, string) { flushes.Add(1) }
 	for range 2 {
 		if err := s.ensureProxyInterfaceBeforeUse(context.Background()); err != nil {
 			t.Fatal(err)
@@ -647,6 +651,9 @@ func TestProxyInterfaceRebindInvalidatesBindingCheck(t *testing.T) {
 	}
 	if job := awaitJobIdle(t, &s.jobs); job.Error != "" {
 		t.Fatal(job)
+	}
+	if flushes.Load() != 1 {
+		t.Fatalf("rebind flushes=%d, want 1", flushes.Load())
 	}
 	if err := s.ensureProxyInterfaceBeforeUse(context.Background()); err != nil || calls.Load() != 2 {
 		t.Fatalf("rebind kept the cached pass: calls=%d err=%v", calls.Load(), err)

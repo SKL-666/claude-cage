@@ -692,7 +692,8 @@ type proxyApplyOptions struct {
 	selectExit    bool
 	// Startup checks the network after guest services are ready. Keep the
 	// gate closed until then, including while repairing an interrupted update.
-	checkAfterAttach bool
+	checkAfterAttach  bool
+	flushNetworkState bool
 }
 
 func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, opt proxyApplyOptions) (returned error) {
@@ -708,6 +709,11 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, opt proxyAppl
 	p.GuestDNS, p.BootstrapDNS = old.DNSEndpoints(), old.BootstrapEndpoints()
 	if err := validateProxyCore(ctx, s.profile, p); err != nil {
 		return err
+	}
+	previewStore := p
+	candidatePolicy := selectProxyExitPolicy(&previewStore, previous, old.ExitPolicy, opt.selectExit)
+	if err := candidatePolicy.Validate(); err != nil {
+		return fmt.Errorf("目标节点保存的出口绑定无效，请先更新出口 IP 设置：%w", err)
 	}
 	// Changing the endpoint requires an environment restart; node-only switches
 	// keep its SSH sessions and VM alive and revoke the gate synchronously.
@@ -764,6 +770,9 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, opt proxyAppl
 	if err := startProxyCore(ctx, s.profile, p); err != nil {
 		s.jobs.execution().stoppedProxyRevision = previous.Revision
 		return err
+	}
+	if opt.flushNetworkState {
+		flushProxyNetworkState(ctx, s.profile)
 	}
 	committed = true
 	s.jobs.execution().settingsSaved()

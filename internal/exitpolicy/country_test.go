@@ -80,8 +80,8 @@ func TestAllModesRequireMatchingNonMainlandCountryEvidence(t *testing.T) {
 			{"invalid country", &Location{IP: "8.8.8.8", CountryCode: "??"}, Unknown},
 			{"mainland geolocation", &Location{IP: "8.8.8.8", CountryCode: "cn"}, Failed},
 			{"United States", &Location{IP: "8.8.8.8", CountryCode: "US"}, Passed},
-			{"Hong Kong", &Location{IP: "8.8.8.8", CountryCode: "HK"}, Passed},
-			{"Macao", &Location{IP: "8.8.8.8", CountryCode: "MO"}, Passed},
+			{"Hong Kong", &Location{IP: "8.8.8.8", CountryCode: "HK"}, Failed},
+			{"Macao", &Location{IP: "8.8.8.8", CountryCode: "MO"}, Failed},
 			{"Taiwan", &Location{IP: "8.8.8.8", CountryCode: "TW"}, Passed},
 		} {
 			t.Run(policy.Mode+"/"+tc.name, func(t *testing.T) {
@@ -89,6 +89,23 @@ func TestAllModesRequireMatchingNonMainlandCountryEvidence(t *testing.T) {
 					t.Fatalf("got %s (%s), want %s", got, message, tc.want)
 				}
 			})
+		}
+	}
+}
+
+func TestUnsupportedExitCountriesAndCGNATRejected(t *testing.T) {
+	for _, code := range []string{"AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY"} {
+		state, msg := CheckExitCountry("8.8.8.8", &Location{IP: "8.8.8.8", CountryCode: code})
+		if state != Failed {
+			t.Errorf("unsupported country %s got %s (%s), want Failed", code, state, msg)
+		}
+	}
+	for _, badIP := range []string{"100.64.0.1", "100.127.255.254", "198.18.0.1", "198.19.255.254", "127.0.0.1", "10.0.0.1", "192.168.1.1"} {
+		if state, msg := CheckExitCountry(badIP, &Location{IP: badIP, CountryCode: "US"}); state != Unknown {
+			t.Errorf("non-public IP %s got %s (%s), want Unknown", badIP, state, msg)
+		}
+		if err := (Policy{Mode: "static", IP: badIP}).Validate(); err == nil {
+			t.Errorf("Policy.Validate accepted non-public IP %s", badIP)
 		}
 	}
 }

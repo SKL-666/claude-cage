@@ -231,6 +231,37 @@ func WarmSelectedRoute(ctx context.Context, profile, target string) error {
 	return err
 }
 
+// FlushNetworkState best-effort flushes fake-IP DNS cache and closes stale
+// connections over the managed core's private Unix control socket after a
+// host physical uplink interface rebind. Unsupported endpoints are ignored.
+func FlushNetworkState(ctx context.Context, profile string) {
+	if profile == "" {
+		return
+	}
+	socketPath := Socket(profile)
+	if _, err := os.Stat(socketPath); err != nil {
+		return
+	}
+	flushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for _, req := range []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodPost, path: "/cache/fakeip/flush"},
+		{method: http.MethodDelete, path: "/connections"},
+	} {
+		err := requestOnSocket(flushCtx, socketPath, req.method, req.path, nil, nil)
+		if err != nil {
+			var core *coreError
+			if errors.As(err, &core) && (core.status == http.StatusNotFound || core.status == http.StatusMethodNotAllowed || core.status == http.StatusNotImplemented) {
+				continue
+			}
+			diagnostics.Log("warn", "proxy", fmt.Sprintf("network state flush %s %s skipped: %v", req.method, req.path, err))
+		}
+	}
+}
+
 func probeDelay(ctx context.Context, profile, route, target string, budget time.Duration) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, budget+5*time.Second)
 	defer cancel()

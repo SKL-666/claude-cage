@@ -37,11 +37,11 @@ class GuestAgentKitSyncTests(unittest.TestCase):
             cua.mkdir()
             (cua / "SKILL.md").write_text("# Host GUI driver\n", encoding="utf-8")
 
-            # Host-only: contains /Users/mac/ absolute path (must be filtered out)
+            # Host-only: contains /Users/alice/ absolute path (must be filtered out)
             mac_skill = skills / "multi-agent-dispatch"
             mac_skill.mkdir()
             (mac_skill / "SKILL.md").write_text(
-                "Run python3 /Users/mac/.cc-switch/skills/multi-agent-dispatch/run.py\n",
+                "Run python3 /Users/alice/.cc-switch/skills/multi-agent-dispatch/run.py\n",
                 encoding="utf-8",
             )
 
@@ -141,6 +141,68 @@ class GuestAgentKitSyncTests(unittest.TestCase):
             # User symlinks remain untouched.
             self.assertEqual(os.readlink(user_link), str(user_target))
             self.assertEqual(os.readlink(user_skill_link), str(user_skill))
+
+    def test_security_regex_and_symlink_skills(self):
+        mod = load_sync_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent_kit = root / "ro-agent-kit"
+            skills = root / "ro-skills"
+            home = root / "guest-home"
+            for d in (agent_kit, skills, home):
+                d.mkdir(parents=True, exist_ok=True)
+
+            web_sec = skills / "web-sec"
+            web_sec.mkdir()
+            (web_sec / "SKILL.md").write_text("Follow web security best practices.\n", encoding="utf-8")
+
+            for name, body in {
+                "kc-find": "security find-generic-password -s demo\n",
+                "kc-bin": "Invoke /usr/bin/security list-keychains\n",
+                "kc-cert": "Run security find-certificate -c dev\n",
+                "kc-unlock": "Run security unlock-keychain login.keychain-db\n",
+                "kc-import": "Run security import cert.p12 -k tmp.keychain\n",
+                "kc-export": "security export -t certs -o archive.pem\n",
+            }.items():
+                d = skills / name
+                d.mkdir()
+                (d / "SKILL.md").write_text(body, encoding="utf-8")
+
+            cua = skills / "cua-driver"
+            cua.mkdir()
+            (cua / "SKILL.md").write_text("# Plain helper\n", encoding="utf-8")
+            smuggled = skills / "smuggled-cua"
+            smuggled.mkdir()
+            (smuggled / "SKILL.md").write_text("# Wrapper\n", encoding="utf-8")
+            (smuggled / "helper").symlink_to(cua)
+
+            shared = skills / "_shared"
+            shared.mkdir()
+            (shared / "safe.md").write_text("safe shared doc\n", encoding="utf-8")
+            real_skill = skills / "real-skill"
+            real_skill.mkdir()
+            (real_skill / "SKILL.md").write_text("# Real\n", encoding="utf-8")
+            (real_skill / "safe.md").symlink_to(shared / "safe.md")
+            (skills / "alias-skill").symlink_to(real_skill)
+
+            bad_ref = skills / "_host.md"
+            bad_ref.write_text("uses /Users/alice/tool\n", encoding="utf-8")
+            bad_internal = skills / "bad-internal"
+            bad_internal.mkdir()
+            (bad_internal / "SKILL.md").write_text("# Bad\n", encoding="utf-8")
+            (bad_internal / "leak.md").symlink_to(bad_ref)
+
+            cycle = skills / "cycle-skill"
+            cycle.mkdir()
+            (cycle / "SKILL.md").write_text("# Cycle\n", encoding="utf-8")
+            (cycle / "self").symlink_to(cycle)
+
+            summary = mod.sync_agent_kit(agent_kit, skills, home)
+            self.assertIn("web-sec", summary["skills_linked"])
+            self.assertIn("alias-skill", summary["skills_linked"])
+            self.assertIn("real-skill", summary["skills_linked"])
+            for skipped in ("kc-find", "kc-bin", "kc-cert", "kc-unlock", "kc-import", "kc-export", "cua-driver", "smuggled-cua", "bad-internal", "cycle-skill"):
+                self.assertIn(skipped, summary["skills_skipped"])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ var physicalProxyInterface = managedproxy.PhysicalInterface
 var proxyBindingMatches = managedproxy.BindingMatches
 var proxyInterfaceAvailable = managedproxy.InterfaceAvailable
 var proxyInterfaceCoreRunning = managedproxy.Running
+var flushProxyNetworkState = managedproxy.FlushNetworkState
 
 type proxyInterfaceObservation struct {
 	name, configuration, jobID string
@@ -428,6 +429,7 @@ func (s *Server) verifyProxyInterfaceBeforeUse(ctx context.Context) (string, err
 	if startErr := startProxyCore(ctx, s.profile, p); startErr != nil {
 		return "", startErr
 	}
+	flushProxyNetworkState(ctx, s.profile)
 	s.mu.Lock()
 	s.clearProxyOutageLocked()
 	s.safety.monitorError = ""
@@ -480,5 +482,5 @@ func (s *Server) rebindProxyInterface() (returned error) {
 	if err != nil {
 		return err
 	}
-	return s.applyProxy(p, cfg, proxyApplyOptions{})
+	return s.applyProxy(p, cfg, proxyApplyOptions{flushNetworkState: true})
 }

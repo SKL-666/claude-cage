@@ -58,7 +58,7 @@ func (p Policy) Validate() error {
 	}
 	if p.IP != "" {
 		ip, err := netip.ParseAddr(p.IP)
-		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		if err != nil || !isPublicIPv4(ip) {
 			return errors.New("固定出口应填写公网 IPv4 地址")
 		}
 	}
@@ -117,7 +117,7 @@ func (p Policy) Evaluate(ip string, location *Location) (State, string) {
 	// A different valid IPv4 already violates a bound static rule even if
 	// the country lookup is unavailable. A match still needs country evidence.
 	if p.Mode == "static" && p.IP != "" && p.IP != ip {
-		if address, err := netip.ParseAddr(ip); err == nil && address.Is4() && address.IsGlobalUnicast() && !address.IsPrivate() {
+		if address, err := netip.ParseAddr(ip); err == nil && isPublicIPv4(address) {
 			return Failed, "检测出口已偏离绑定的静态 IP"
 		}
 	}

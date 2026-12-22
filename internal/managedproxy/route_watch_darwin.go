@@ -3,9 +3,11 @@
 package managedproxy
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,6 +27,7 @@ func StartRouteWatcher() {
 	routeWatchOnce.Do(func() {
 		fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
 		if err != nil {
+			diagnostics.Log("warn", "proxy", fmt.Sprintf("AF_ROUTE socket unavailable; falling back to polling: %v", err))
 			return
 		}
 		go func() {

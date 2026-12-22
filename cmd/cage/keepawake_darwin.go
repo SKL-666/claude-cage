@@ -9,8 +9,29 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 	"github.com/Lee-xeo/Claude-Cage/internal/keepawake"
 )
+
+func cliInstanceDir(profile string) string {
+	if containerenv.Configured(profile) {
+		return filepath.Join(profile, "state", "container", "environment")
+	}
+	return filepath.Join(profile, "state", "lima", cage.InstanceName(profile, cage.EnvironmentDir(profile)))
+}
+
+const cliKeepAwakeIdleTimeout = 5 * time.Minute
+
+func shouldHoldCLIKeepAwake(lowBattery bool, batteryErr error, startedAt, now, lastActivity time.Time, gateOK bool) bool {
+	if batteryErr != nil || lowBattery {
+		return false
+	}
+	if gateOK && !lastActivity.IsZero() && now.Sub(startedAt) >= cliKeepAwakeIdleTimeout && now.Sub(lastActivity) >= cliKeepAwakeIdleTimeout {
+		return false
+	}
+	return true
+}
 
 func cliKeepAwakeEnabled(profile string) bool {
 	if profile == "" {
@@ -51,11 +72,24 @@ func startCLIKeepAwake(parent context.Context, profile string) func() {
 		}
 		defer stopHold()
 
+		startedAt := time.Now()
 		check := func() {
 			probeCtx, probeCancel := context.WithTimeout(ctx, 3*time.Second)
 			low, err := keepawake.LowBattery(probeCtx)
 			probeCancel()
-			if err != nil || low {
+			var lastActivity time.Time
+			gateOK := false
+			if err == nil && !low {
+				if client, gateErr := cage.OpenGateClient(cliInstanceDir(profile)); gateErr == nil {
+					gCtx, gCancel := context.WithTimeout(ctx, 2*time.Second)
+					if st, stErr := client.Status(gCtx); stErr == nil {
+						lastActivity = st.LastActivity
+						gateOK = true
+					}
+					gCancel()
+				}
+			}
+			if !shouldHoldCLIKeepAwake(low, err, startedAt, time.Now(), lastActivity, gateOK) {
 				stopHold()
 				return
 			}

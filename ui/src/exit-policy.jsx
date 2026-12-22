@@ -5,7 +5,7 @@ import { canonicalExitPolicy } from "./safety-state.mjs";
 import { activeInterfaceLanguage, useTranslation } from "./interface-language.mjs";
 
 const countries =
-  "US GB CA DE FR NL SE FI IE CH AU NZ JP SG KR HK MO TW IN BR".split(" ");
+  "US GB CA DE FR NL SE FI IE CH AU NZ JP SG KR TW IN BR".split(" ");
 const regionNamesCache = new Map();
 function regionName(code, locale) {
   let formatter = regionNamesCache.get(locale);
@@ -55,7 +55,7 @@ export function ExitPolicyFields({
     <>
       <div className="section-title">
         <h3>{tr("IP 变化规则")}</h3>
-        <p>{tr("中国大陆出口禁止放行；静态 IP 和不限地区也必须确认出口国家。")}</p>
+        <p>{tr("中国大陆及不支持地区禁止放行；静态 IP 和不限地区也必须确认出口国家。")}</p>
       </div>
       <label className="toggle-row">
         <span>
@@ -93,7 +93,7 @@ export function ExitPolicyFields({
               <option value="city">{tr("同一城市")}</option>
               <option value="region">{tr("同一州／省")}</option>
               <option value="country">{tr("同一国家／地区")}</option>
-              <option value="any">{tr("不限地区（中国大陆除外）")}</option>
+              <option value="any">{tr("不限地区（不支持地区除外）")}</option>
             </InlineSelect>
           </label>
           {policy.scope !== "any" && (

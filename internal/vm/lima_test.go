@@ -863,3 +863,144 @@ func TestLimaEditFlushesTheInstanceDirectory(t *testing.T) {
 		t.Fatalf("synced %q, instance %q", synced, p.Dir)
 	}
 }
+
+func TestReconcileStartMountSettingsTransitions(t *testing.T) {
+	apply := func(inst Instance, s Settings) Instance {
+		out := inst
+		if s.VMType != nil {
+			out.VMType = *s.VMType
+		}
+		if s.MountType != nil {
+			out.MountType = *s.MountType
+		}
+		if s.Mounts != nil {
+			out.Mounts = *s.Mounts
+		}
+		return out
+	}
+
+	proj := "/tmp/cage-test-project"
+	off := false
+	ro := []cage.ReadOnlyHostMount{
+		{Location: "/tmp/stage/shared", MountPoint: cage.GuestAgentKitMountPoint},
+		{Location: "/tmp/stage/skills", MountPoint: cage.GuestSkillsMountPoint},
+	}
+
+	t.Run("auto without agent-kit upgrades reverse-sshfs to virtiofs", func(t *testing.T) {
+		inst := Instance{
+			VMType:    limatype.VZ,
+			MountType: ReverseSSHFS,
+			Mounts:    []Mount{{Location: proj, MountPoint: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin"}}},
+		}
+		var s Settings
+		reconcileStartMountSettings(&inst, nil, "auto", "darwin", &s)
+		if s.MountType == nil || *s.MountType != VirtioFS || s.VMType == nil || *s.VMType != limatype.VZ || s.Mounts == nil {
+			t.Fatalf("expected upgrade to virtiofs, got settings=%+v", s)
+		}
+		got := apply(inst, s)
+		if len(got.Mounts) != 1 || got.Mounts[0].SSHFS != nil {
+			t.Fatalf("expected SSHFS cleared for virtiofs, got %+v", got.Mounts)
+		}
+		if err := Confined(&got); err != nil {
+			t.Fatalf("Confined failed: %v", err)
+		}
+	})
+
+	t.Run("disabling agent-kit in auto mode stays confined under virtiofs", func(t *testing.T) {
+		inst := Instance{
+			VMType:    limatype.VZ,
+			MountType: ReverseSSHFS,
+			Mounts: []Mount{
+				{Location: proj, MountPoint: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin"}},
+				{Location: "/tmp/stage/shared", MountPoint: cage.GuestAgentKitMountPoint, Writable: false, SSHFS: &SSHFS{SFTPDriver: "builtin"}},
+				{Location: "/tmp/stage/skills", MountPoint: cage.GuestSkillsMountPoint, Writable: false, SSHFS: &SSHFS{SFTPDriver: "builtin"}},
+			},
+		}
+		var s Settings
+		reconcileStartMountSettings(&inst, nil, "auto", "darwin", &s)
+		if s.MountType == nil || *s.MountType != VirtioFS || s.Mounts == nil {
+			t.Fatalf("expected mountType virtiofs and updated mounts, got %+v", s)
+		}
+		got := apply(inst, s)
+		if len(got.Mounts) != 1 || got.Mounts[0].Location != proj || got.Mounts[0].SSHFS != nil {
+			t.Fatalf("expected only project mount without SSHFS, got %+v", got.Mounts)
+		}
+		if err := Confined(&got); err != nil {
+			t.Fatalf("Confined failed after disabling agent-kit: %v", err)
+		}
+	})
+
+	t.Run("explicit fallback virtiofs to reverse-sshfs restores builtin sshfs", func(t *testing.T) {
+		inst := Instance{
+			VMType:    limatype.VZ,
+			MountType: VirtioFS,
+			Mounts:    []Mount{{Location: proj, MountPoint: proj, Writable: true}},
+		}
+		var s Settings
+		reconcileStartMountSettings(&inst, ro, ReverseSSHFS, "darwin", &s)
+		if s.MountType == nil || *s.MountType != ReverseSSHFS || s.Mounts == nil {
+			t.Fatalf("expected fallback to reverse-sshfs, got %+v", s)
+		}
+		got := apply(inst, s)
+		if len(got.Mounts) != 3 {
+			t.Fatalf("expected 3 mounts, got %+v", got.Mounts)
+		}
+		for _, m := range got.Mounts {
+			if m.SSHFS == nil || m.SSHFS.SFTPDriver != "builtin" {
+				t.Fatalf("mount missing builtin sshfs: %+v", m)
+			}
+		}
+		if err := Confined(&got); err != nil {
+			t.Fatalf("Confined failed after fallback: %v", err)
+		}
+	})
+
+	t.Run("reverse-sshfs preserves cache and readonly names while forcing builtin driver", func(t *testing.T) {
+		inst := Instance{
+			VMType:    limatype.VZ,
+			MountType: ReverseSSHFS,
+			Mounts: []Mount{{
+				Location:   proj,
+				MountPoint: proj,
+				Writable:   true,
+				SSHFS:      &SSHFS{SFTPDriver: "external", Cache: &off, ReadonlyNames: []string{".git"}},
+			}},
+		}
+		var s Settings
+		reconcileStartMountSettings(&inst, nil, ReverseSSHFS, "darwin", &s)
+		got := apply(inst, s)
+		if got.Mounts[0].SSHFS == nil || got.Mounts[0].SSHFS.SFTPDriver != "builtin" ||
+			got.Mounts[0].SSHFS.Cache == nil || *got.Mounts[0].SSHFS.Cache != false ||
+			!slices.Equal(got.Mounts[0].SSHFS.ReadonlyNames, []string{".git"}) {
+			t.Fatalf("expected preserved sshfs fields with builtin driver, got %+v", got.Mounts[0].SSHFS)
+		}
+		if inst.Mounts[0].SSHFS.SFTPDriver != "external" {
+			t.Fatal("reconcileStartMountSettings must not mutate input SSHFS struct")
+		}
+		if err := Confined(&got); err != nil {
+			t.Fatalf("Confined failed: %v", err)
+		}
+	})
+
+	t.Run("auto preserves reverse-sshfs when mount has ReadonlyNames", func(t *testing.T) {
+		inst := Instance{
+			VMType:    limatype.VZ,
+			MountType: ReverseSSHFS,
+			Mounts: []Mount{{
+				Location:   proj,
+				MountPoint: proj,
+				Writable:   true,
+				SSHFS:      &SSHFS{SFTPDriver: "builtin", ReadonlyNames: []string{".git"}},
+			}},
+		}
+		var s Settings
+		reconcileStartMountSettings(&inst, nil, "auto", "darwin", &s)
+		got := apply(inst, s)
+		if got.MountType != ReverseSSHFS || got.Mounts[0].SSHFS == nil || !slices.Equal(got.Mounts[0].SSHFS.ReadonlyNames, []string{".git"}) {
+			t.Fatalf("expected reverse-sshfs and ReadonlyNames preserved, got mountType=%s mounts=%+v", got.MountType, got.Mounts)
+		}
+		if err := Confined(&got); err != nil {
+			t.Fatalf("Confined failed: %v", err)
+		}
+	})
+}
