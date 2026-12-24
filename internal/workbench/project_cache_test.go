@@ -74,3 +74,16 @@ func TestRefreshProjectFilesNeedsARunningLinuxGuest(t *testing.T) {
 		t.Fatalf("stopped environment: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestLocalProjectShareAccess(t *testing.T) {
+	owner := &reversesshfs.Owner{UID: 1000, GID: 1000}
+	for _, cache := range []bool{false, true} {
+		vm := localProjectShareOptions(owner, cache, false)
+		if strings.Contains(vm, "allow_other") || !strings.Contains(vm, "cache=no,nodev,nosuid,uid=1000,gid=1000") || strings.Contains(vm, "entry_timeout=") != cache {
+			t.Fatalf("unexpected VM options: %s", vm)
+		}
+		if got := localProjectShareOptions(owner, cache, true); got != projectShareOptions(owner, cache) || !strings.Contains(got, ",allow_other,") {
+			t.Fatalf("unexpected container options: %s", got)
+		}
+	}
+}

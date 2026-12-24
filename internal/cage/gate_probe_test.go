@@ -840,3 +840,22 @@ func TestQueryExitIPRejectsCGNATAndPollutedBody(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryExitOneServiceNoFallback(t *testing.T) {
+	var calls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		index := int(calls.Add(1)-1) % len(exitProbeServices)
+		if r.Method != "CONNECT" || !strings.HasPrefix(exitProbeServices[index].endpoint, "https://"+strings.TrimSuffix(r.Host, ":443")+"/") {
+			t.Error("unexpected recovery service")
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	cfg := DefaultConfig()
+	cfg.ProxyURL = proxy.URL
+	for i := 0; i <= len(exitProbeServices); i++ {
+		if ip, err := ProbeRecoveryExit(t.Context(), cfg, i); err == nil || ip != "" || int(calls.Load()) != i+1 {
+			t.Fatal("expected one rejected request per probe")
+		}
+	}
+}

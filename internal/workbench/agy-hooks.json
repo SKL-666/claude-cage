@@ -1,0 +1,18 @@
+{
+  "agent-activity": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 -I \"$HOME/.local/lib/agent-activity.py\" --agy-hook",
+        "timeout": 3
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 -I \"$HOME/.local/lib/agent-activity.py\" --agy-hook",
+        "timeout": 3
+      }
+    ]
+  }
+}

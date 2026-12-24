@@ -80,3 +80,47 @@ func TestProjectRemovalRefreshesExternalSessions(t *testing.T) {
 		t.Fatal("guest history changed", err)
 	}
 }
+
+func TestProjectRemovalRequiresConfirmedHeadlessWhenTabsUnavailable(t *testing.T) {
+	s := testServer(t)
+	project, _ := filepath.EvalSymlinks(t.TempDir())
+	if err := s.rememberSharedProject(project); err != nil {
+		t.Fatal(err)
+	}
+	s.ready = true
+	s.preferences.ClaudeTerminalCommand = "custom-shell"
+	s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 503, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}))
+	home := t.TempDir()
+	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=" + home + ":/usr/bin:/bin"})
+	const inactive = "LoadState=loaded\nActiveState=inactive"
+	const active = "LoadState=loaded\nActiveState=active"
+	const missing = "LoadState=not-found\nActiveState=inactive"
+	for _, tc := range []struct {
+		browser, editor string
+		want            int
+	}{
+		{active, inactive, 409},
+		{"LoadState=loaded\nActiveState=activating", inactive, 409},
+		{missing, inactive, 409},
+		{inactive, active, 409},
+		{inactive, missing, 409},
+		{inactive, inactive, 200},
+	} {
+		script := `#!/bin/sh
+case "$*" in
+  "show "*browser-session.service) echo ` + shellescape.Quote(tc.browser) + ` ;;
+  "show "*code-editor.service) echo ` + shellescape.Quote(tc.editor) + ` ;;
+  *) exit 1 ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(home, "systemctl"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		removeProjectRequest(t, s, project, tc.want)
+	}
+	if _, err := s.projectWorkspace(project); err == nil {
+		t.Fatal("headless removal did not revoke project access")
+	}
+}

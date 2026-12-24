@@ -38,6 +38,19 @@ func ProbeExitIP(ctx context.Context, cfg Config) (string, error) {
 	return probeExitIP(context.WithValue(ctx, selectedRouteProbe{}, true), e, exitProbeReachabilityURL)
 }
 
+// ProbeRecoveryExit samples one fixed service, without the normal fan-out or
+// connectivity fallback. A result is only a scheduling hint, never a grant.
+func ProbeRecoveryExit(ctx context.Context, cfg Config, sequence int) (string, error) {
+	e, err := NewEgress(cfg)
+	if err != nil {
+		return "", err
+	}
+	transport := &http.Transport{DialContext: e.DialContext, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("probe redirect refused") }}
+	return queryExitIPService(ctx, client, exitProbeServices[uint(sequence)%uint(len(exitProbeServices))])
+}
+
 // selectedRouteProbe marks a probe through the applied route, whose hops are
 // the ones the core log consumer maps REALITY failures to.
 type selectedRouteProbe struct{}

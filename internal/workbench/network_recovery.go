@@ -19,6 +19,8 @@ type networkRecovery struct {
 	Epoch                uint64
 	Next                 time.Time
 	Attempts             int
+	probeAfter           time.Time
+	probeSequence        int
 	coreUnavailable      bool
 	coreRecoveryAdvanced bool
 	pressureLogged       bool
@@ -196,6 +198,11 @@ func (s *Server) scheduleNetworkRecovery(state cage.GateStatus) {
 		fastWake:      fastWake,
 	}
 	if fastWake {
+		// The network loop may already have consumed the original wake.
+		select {
+		case s.wakeNetworkNotify <- struct{}{}:
+		default:
+		}
 		diagnostics.Log("info", "network", "wake lease expiry detected; fast wake renewal scheduled immediately")
 	} else {
 		diagnostics.Log("warn", "network", "temporary monitoring failure; full recheck scheduled: "+state.Reason)
@@ -204,6 +211,88 @@ func (s *Server) scheduleNetworkRecovery(state cage.GateStatus) {
 
 func recoveryMatches(r networkRecovery, state cage.GateStatus, configuration string, paused bool, generation uint64) bool {
 	return r.RunID != "" && !paused && generation == r.PauseVersion && state.RunID == r.RunID && state.Configuration == r.Configuration && configuration == r.Configuration && state.Epoch == r.Epoch && state.Mode == cage.GateClosed
+}
+
+func recoveryProbeInterval(attempts int) time.Duration {
+	return time.Duration(min(45, 5+5*attempts)) * time.Second
+}
+
+// Called with s.mu held. A probe can only affect its original recovery.
+func (s *Server) canProbeRecoveryLocked(r networkRecovery) bool {
+	return s.recovery == r && !s.networkPaused && !s.closing && s.ready &&
+		!s.jobs.snapshot().Running && s.safety.pauseVersion == r.PauseVersion
+}
+
+// probeRecovery runs serially in the network monitor, outside the lifecycle
+// lock. No extra timers or goroutines, and no change to the scheduled retry
+// on failure. The normal recovery path still validates the gate before use.
+func (s *Server) probeRecovery(ctx context.Context, probe func(context.Context, cage.Config, int) (string, error)) {
+	s.mu.Lock()
+	r := s.recovery
+	now := time.Now()
+	if r.Attempts == 0 || r.probeAfter.IsZero() || now.Before(r.probeAfter) ||
+		r.Next.Sub(now) <= 2*monitorRoundInterval || r.coreUnavailable || r.pressureBackoff || r.pressureLogged ||
+		!s.canProbeRecoveryLocked(r) {
+		s.mu.Unlock()
+		return
+	}
+	expected := s.safety.lastVerifiedExitIP
+	if s.safety.lastVerifiedConfig != r.Configuration || s.safety.lastVerifiedRunID != r.RunID {
+		expected = ""
+	}
+	s.mu.Unlock()
+
+	cfg, err := loadConfig(s.configPath)
+	if err != nil || cfg.Fingerprint() != r.Configuration || cfg.RequireManagedProxy(s.profile) != nil {
+		return
+	}
+	if cfg.ExitPolicy.Mode == "static" {
+		expected = cfg.ExitPolicy.IP
+	}
+	if expected == "" || ctx.Err() != nil {
+		return
+	}
+	client, err := s.gateClient()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	matches := func() bool {
+		state, err := client.Status(ctx)
+		return err == nil && recoveryMatches(r, state, cfg.Fingerprint(), false, r.PauseVersion)
+	}
+	if !matches() {
+		return
+	}
+	s.mu.Lock()
+	if !s.canProbeRecoveryLocked(r) {
+		s.mu.Unlock()
+		return
+	}
+	s.recovery.probeAfter = time.Now().Add(recoveryProbeInterval(r.Attempts))
+	s.recovery.probeSequence++
+	r = s.recovery
+	s.mu.Unlock()
+
+	ip, err := probe(ctx, cfg, r.probeSequence-1)
+	if err != nil || ip != expected || ctx.Err() != nil || !matches() {
+		return
+	}
+	current, err := loadConfig(s.configPath)
+	if err != nil || current.Fingerprint() != r.Configuration || current.RequireManagedProxy(s.profile) != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.canProbeRecoveryLocked(r) || ctx.Err() != nil || !time.Now().Before(r.Next) {
+		return
+	}
+	s.recovery.Next = time.Now()
+	// If full validation still fails, throttle further accelerations for this
+	// incident without ever delaying its regular scheduled rechecks.
+	s.recovery.probeAfter = s.recovery.Next.Add(5 * time.Minute)
+	diagnostics.Log("info", "network", "expected proxy exit observed; advancing full recheck")
 }
 
 // Called with s.op held. Admission uses the ordinary job queue and never changes
@@ -385,6 +474,11 @@ func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) erro
 	delay := time.Duration(min(300, 15<<min(s.recovery.Attempts, 5))) * time.Second
 	now := time.Now()
 	s.recovery.Next = now.Add(delay)
+	// A failed accelerated check may indicate a persistent non-network
+	// failure. Never replace a longer probe cooldown with a shorter delay.
+	if due := now.Add(recoveryProbeInterval(s.recovery.Attempts)); due.After(s.recovery.probeAfter) {
+		s.recovery.probeAfter = due
+	}
 	s.recovery.pressureLogged = false
 	s.recovery.pressureSince = time.Time{}
 	s.recovery.pressureBackoff = guestPressure || hostPressure

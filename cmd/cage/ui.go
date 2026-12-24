@@ -308,12 +308,14 @@ check_shared_mount() {
   if [ ! -r "$mountinfo_file" ]; then
     return 0
   fi
-  if [ ! -d "$target_proj" ]; then
-    return 1
-  fi
-  real_proj=$(readlink -f "$target_proj" 2>/dev/null || printf '%s' "$target_proj")
-  if [ ! -d "$real_proj" ]; then
-    return 1
+  # The flock holder runs as root, which cannot stat an owner-only
+  # SSHFS share. Resolve the directory as the original guest user.
+  if [ "$EUID" = 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+    real_proj=$(setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups --no-new-privs realpath -e -- "$target_proj/." 2>/dev/null) || return 1
+  else
+    [ -d "$target_proj" ] || return 1
+    real_proj=$(readlink -f "$target_proj" 2>/dev/null || printf '%s' "$target_proj")
+    [ -d "$real_proj" ] || return 1
   fi
   awk -v real="$real_proj" '
     {
@@ -399,7 +401,7 @@ cage_ensure_body() {
     fi
   fi
 
-  auth_db="/home/cage/.local/share/web-workbench/auth.db"
+  auth_db="${CAGE_UI_HOME:-${HOME:-}}/.local/share/web-workbench/auth.db"
   for i in $(seq 1 30); do
     unit_state=$(systemctl is-active web-workbench.service 2>/dev/null || true)
     if [ "$mode" = "no-start" ] && [ "$unit_state" != "active" ]; then
@@ -462,7 +464,9 @@ if code == 0:
     print("wait")
     sys.exit(0)
 if code in (401, 403):
-    print("ready" if db_exists else "needs_setup")
+    sc, sb = get("http://127.0.0.1:3001/api/auth/status")
+    setup = sc == 200 and '"needssetup":true' in sb.replace(" ", "").lower()
+    print("ready" if db_exists and not setup else "needs_setup")
     sys.exit(0)
 if code == 200:
     sc, sb = get("http://127.0.0.1:3001/api/auth/status")
@@ -519,6 +523,7 @@ if [ "$mode" = "start" ] || [ "$mode" = "stop" ]; then
   if command -v flock >/dev/null 2>&1; then
     exec sudo env \
       PATH="$PATH" \
+      CAGE_UI_HOME="${HOME:-}" \
       CAGE_MOUNTINFO_PATH="${CAGE_MOUNTINFO_PATH:-}" \
       CAGE_DESIRED_PROJECT="${CAGE_DESIRED_PROJECT:-}" \
       CAGE_DESIRED_SCOPE="${CAGE_DESIRED_SCOPE:-}" \

@@ -92,3 +92,42 @@ func TestKeepAwakeTracksHostCLIAndEgressAndTerminalActivity(t *testing.T) {
 		t.Fatalf("closed gate must not hold keepawake, got %+v", tasks)
 	}
 }
+
+func TestWakeObservesExpiredLeaseBeforeNextMonitorInterval(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(map[bool]string{false: "active", true: "paused"}[paused], func(t *testing.T) {
+			s, gate := tabOpenMonitorServer(t)
+			// Simulate a paused monotonic clock and a wall lease that elapsed asleep.
+			s.safety.VerifiedAt = time.Now().Add(-10 * time.Second)
+			s.safety.Gate.Until = time.Now().Round(0).Add(-time.Second)
+			s.networkPaused = paused
+			gate.Close("检查或监测授权已到期")
+			network := s.wakeNetworkSignal()
+			s.handleSystemWake("test")
+			// The network loop may consume the wake before safety observes closure.
+			select {
+			case <-network:
+			default:
+				t.Fatal("missing wake")
+			}
+			s.monitorSafety()
+			s.mu.Lock()
+			r := s.recovery
+			s.mu.Unlock()
+			if paused {
+				if r.RunID != "" {
+					t.Fatal("wake overrode pause")
+				}
+				return
+			}
+			if !r.fastWake || r.Epoch != gate.Status().Epoch || r.Next.After(time.Now()) {
+				t.Fatal("expired lease deferred by monitor interval")
+			}
+			select {
+			case <-network:
+			default:
+				t.Fatal("network loop not notified after observing expiry")
+			}
+		})
+	}
+}

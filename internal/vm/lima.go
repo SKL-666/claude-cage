@@ -939,6 +939,11 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 }
 
 func reconcileStartMountSettings(existing *Instance, mountMode, goos string, settings *Settings) {
+	// Never silently rewrite an unconfined mount into a confined one; let
+	// Confined() fail closed during Start.
+	if Confined(existing) != nil {
+		return
+	}
 	merged := append([]Mount(nil), existing.Mounts...)
 	hasReadonlyNames := false
 	for _, m := range merged {
@@ -968,11 +973,6 @@ func reconcileStartMountSettings(existing *Instance, mountMode, goos string, set
 	for i := range merged {
 		if merged[i].SSHFS == nil {
 			merged[i].SSHFS = &SSHFS{SFTPDriver: "builtin"}
-			mountsChanged = true
-		} else if merged[i].SSHFS.SFTPDriver != "builtin" {
-			copied := *merged[i].SSHFS
-			copied.SFTPDriver = "builtin"
-			merged[i].SSHFS = &copied
 			mountsChanged = true
 		}
 	}

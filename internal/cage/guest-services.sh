@@ -237,7 +237,7 @@ if ancestors:
         mp = view.get("mount", "")
         allows = [a for a in view.get("allow", []) if a]
         if not mp or not os.path.isdir(mp):
-            continue
+            sys.exit("cannot isolate shared ancestor")
         stage = f"/tmp/.cage-web-iso-{os.getpid()}-{vidx}"
         os.makedirs(stage, mode=0o700, exist_ok=True)
         slots = []
@@ -263,9 +263,10 @@ else:
     mask_lines = [line.strip() for line in mask_file.read_text(encoding="utf-8").splitlines()] if mask_file.is_file() else []
 
 for mp in mask_lines:
-    if not mp or not os.path.isdir(mp):
+    if not mp:
         continue
-    run_best_effort(["umount", "-l", mp])
+    # Owner-only SSHFS can deny stat to root. Always require the mask.
+    run_best_effort(["umount", "-cl", "--", mp])
     run(["mount", "-t", "tmpfs", "-o", "ro,size=4k,mode=0000", "tmpfs", mp])
 
 active_proj = guest_home
@@ -306,8 +307,8 @@ def is_on_shared_mount(path):
     return best_fs in ("virtiofs", "fuse.sshfs", "9p") or best_fs.startswith("fuse.")
 
 if proj:
-    if os.path.isdir(proj) and is_on_shared_mount(proj):
-        os.chdir(proj)
+    if is_on_shared_mount(proj):
+        # Enter the project only as its FUSE owner after setpriv.
         active_proj = proj
     else:
         def _clear_atomic(path):
@@ -345,12 +346,13 @@ os.execve(
         f"--regid={pw.pw_gid}",
         "--init-groups",
         "--no-new-privs",
-        "/usr/local/libexec/web-workbench-start",
+        "/usr/local/libexec/web-workbench-start", active_proj,
     ],
     env,
 )
 PYISOLATE
 fi
+if [ "$#" -gt 0 ]; then cd -- "$1" || exit 76; fi
 export HOST=127.0.0.1
 export PORT=3001
 export SERVER_PORT=3001
@@ -378,7 +380,8 @@ if [ -z "$bin" ]; then
   echo "web-workbench binary (cloudcli) is not installed; install @cloudcli-ai/cloudcli first." >&2
   exit 127
 fi
-exec "$bin" --host 127.0.0.1 --port 3001
+# CloudCLI accepts HOST via the environment and treats --host values as commands.
+exec "$bin" --port 3001
 SCRIPT
 sudo chmod 0755 /usr/local/libexec/web-workbench-start
 sudo tee /etc/systemd/system/web-workbench.service >/dev/null <<'UNIT'

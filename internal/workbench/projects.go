@@ -309,7 +309,7 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	s.mu.Lock()
 	cache := s.preferences.ProjectFileCache
 	s.mu.Unlock()
-	script := mount.Command(filepath.ToSlash(path), projectShareOptions(owner, cache))
+	script := mount.Command(filepath.ToSlash(path), localProjectShareOptions(owner, cache, containerenv.Configured(s.profile)))
 	cmd := s.sshCommand(s.lifetimeContext(), "-T", s.sshTarget(), "--", script)
 	share, err := startProjectTransport(cmd, path, owner)
 	if err != nil {
@@ -430,11 +430,22 @@ func parseGuestOwner(output []byte) *reversesshfs.Owner {
 // sshfs's own because only the kernel's can be dropped on request
 // (refreshProjectFiles).
 func projectShareOptions(owner *reversesshfs.Owner, cache bool) string {
+	return localProjectShareOptions(owner, cache, true)
+}
+
+// The Lima guest mounts and uses the share as the same user. Keep FUSE's
+// owner-only default without requiring user_allow_other in /etc/fuse.conf.
+// Container and root-mounted cloud shares retain their existing access model.
+func localProjectShareOptions(owner *reversesshfs.Owner, cache, allowOther bool) string {
+	base := containerenv.OwnerShareOptions
+	if allowOther {
+		base = containerenv.ShareOptions
+	}
 	ids := `uid="$(id -u)",gid="$(id -g)"`
 	if owner != nil {
 		ids = fmt.Sprintf("uid=%d,gid=%d", owner.UID, owner.GID)
 	}
-	options := containerenv.ShareOptions + "," + ids
+	options := base + "," + ids
 	if cache {
 		options += fmt.Sprintf(",entry_timeout=%d,attr_timeout=%d,negative_timeout=%d", projectFileCacheSeconds, projectFileCacheSeconds, projectFileCacheSeconds)
 	}

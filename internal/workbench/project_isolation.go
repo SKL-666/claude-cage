@@ -97,12 +97,16 @@ type ancestorMaskView struct {
 }
 
 type projectIsolationPlan struct {
+	KnownShares []string
+	// Even the first project needs a private mount tree so later shares
+	// cannot propagate into an already-running terminal.
+	PrivateMounts  bool
 	MaskGuestPaths []string
 	AncestorViews  []ancestorMaskView
 }
 
 func (p projectIsolationPlan) empty() bool {
-	return len(p.MaskGuestPaths) == 0 && len(p.AncestorViews) == 0
+	return !p.PrivateMounts && len(p.MaskGuestPaths) == 0 && len(p.AncestorViews) == 0
 }
 
 // buildProjectIsolationPlan separates mounted project directories into:
@@ -169,7 +173,7 @@ func buildProjectIsolationPlan(allowedHostPaths, mountedHostPaths []string) proj
 		}
 	}
 
-	var plan projectIsolationPlan
+	plan := projectIsolationPlan{PrivateMounts: len(cleanMounted) > 0}
 	ancestorMounts := make([]string, 0)
 	for _, m := range cleanMounted {
 		exactOrUnderAllowed := false
@@ -242,13 +246,30 @@ func projectIsolationMaskPaths(allowedHostPaths, mountedHostPaths []string) []st
 
 func projectMountMaskSetup(plan projectIsolationPlan) string {
 	var b strings.Builder
+	// A project can be mounted after the host prepares the plan but before
+	// unshare runs. Check the private mount table before starting user code.
+	if len(plan.KnownShares) > 0 {
+		b.WriteString(`while read -r mid parent dev root target rest; do
+  case "$rest" in *" - fuse.sshfs "*) ;; *) continue ;; esac
+  printf -v target '%b' "$target"
+  case "$target" in
+`)
+		for _, share := range plan.KnownShares {
+			fmt.Fprintf(&b, "    %s) continue ;;\n", shellescape.Quote(share))
+		}
+		b.WriteString(`  esac
+  umount -cl -- "$target"
+  mount -t tmpfs -o ro,size=4k,mode=0000 tmpfs "$target"
+done < /proc/self/mountinfo
+`)
+	}
 	for viewIdx, view := range plan.AncestorViews {
 		mq := shellescape.Quote(view.MountGuestPath)
 		stage := fmt.Sprintf("/tmp/.cage-iso-$$-%d", viewIdx)
 		sq := shellescape.Quote(stage)
-		b.WriteString("if [ -d ")
+		b.WriteString("[ -d ")
 		b.WriteString(mq)
-		b.WriteString(" ]; then\n")
+		b.WriteString(" ] || exit 1\n")
 		b.WriteString("  rm -rf ")
 		b.WriteString(sq)
 		b.WriteString("\n  mkdir -p -m 0700 ")
@@ -292,17 +313,15 @@ func projectMountMaskSetup(plan projectIsolationPlan) string {
 		b.WriteString(mq)
 		b.WriteString("\n  rm -rf ")
 		b.WriteString(sq)
-		b.WriteString("\nfi\n")
+		b.WriteString("\n")
 	}
 	for _, gp := range plan.MaskGuestPaths {
+		// Owner-only FUSE can deny stat even to root. Detach the exact
+		// mount in this private namespace without resolving it first.
+		// Never start the session if masking fails.
 		q := shellescape.Quote(gp)
-		b.WriteString("if [ -d ")
-		b.WriteString(q)
-		b.WriteString(" ]; then umount -l ")
-		b.WriteString(q)
-		b.WriteString(" 2>/dev/null || true; mount -t tmpfs -o ro,size=4k,mode=0000 tmpfs ")
-		b.WriteString(q)
-		b.WriteString("; fi\n")
+		fmt.Fprintf(&b, "if findmnt -rn --nocanonicalize --mountpoint %s >/dev/null; then umount -cl -- %s; fi\n", q, q)
+		fmt.Fprintf(&b, "mount -t tmpfs -o ro,size=4k,mode=0000 tmpfs %s\n", q)
 	}
 	return b.String()
 }
@@ -311,7 +330,7 @@ func projectMountMaskSetup(plan projectIsolationPlan) string {
 // namespace (`unshare -m`, `mount --make-rprivate /`), masks unrelated projects
 // and sibling dirs inside mounted ancestor dirs, and drops back to the invoking
 // UID with `--no-new-privs` so setuid `sudo` cannot escape the mount namespace.
-// Returns command unchanged only when there are zero paths to isolate.
+// A single project still needs isolation from future mounts.
 func wrapProjectIsolationPlan(plan projectIsolationPlan, command string) string {
 	if plan.empty() {
 		return command
@@ -346,7 +365,14 @@ func (s *Server) sessionIsolationPlan(allowedHostPaths ...string) projectIsolati
 			}
 		}
 	}
-	return buildProjectIsolationPlan(allowedHostPaths, mounted)
+	plan := buildProjectIsolationPlan(allowedHostPaths, mounted)
+	if plan.PrivateMounts {
+		plan.KnownShares = append(plan.KnownShares, guestPath(envDir))
+		for _, path := range mounted {
+			plan.KnownShares = append(plan.KnownShares, guestPath(path))
+		}
+	}
+	return plan
 }
 
 func (s *Server) sessionMaskGuestPaths(allowedHostPaths ...string) []string {

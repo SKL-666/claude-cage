@@ -345,7 +345,7 @@ func TestLimaEphemeralPorts(t *testing.T) {
 	if err != nil || inst.Config == nil {
 		t.Fatalf("inspect: %v %v", err, inst.Errors)
 	}
-	if n := len(inst.Config.PortForwards); n != 5 || inst.Config.PortForwards[0].GuestPort != 40000 {
+	if n := len(inst.Config.PortForwards); n != 6 || inst.Config.PortForwards[0].GuestPort != 40000 {
 		t.Errorf("port forwards: %+v", inst.Config.PortForwards)
 	}
 	def := limatype.PortForward{}
@@ -363,6 +363,7 @@ func TestLimaEphemeralPorts(t *testing.T) {
 		{Protocol: "tcp", Ip: "127.0.0.1", Port: 18962},
 		{Protocol: "tcp", Ip: "127.0.0.1", Port: 18080},
 		{Protocol: "tcp", Ip: "127.0.0.1", Port: 16080},
+		{Protocol: "tcp", Ip: "127.0.0.1", Port: 3001},
 	} {
 		got = nil
 		fw.OnEvent(cctx, nil, &api.Event{AddedLocalPorts: []*api.IPPort{p}})
@@ -387,7 +388,7 @@ func TestLimaEphemeralPorts(t *testing.T) {
 	y := filepath.Join(inst.Dir, "lima.yaml")
 	before, _ := os.ReadFile(y)
 	l.Start(ctx, "p-12345678", io.Discard)
-	if after, _ := os.ReadFile(y); string(after) != string(before) || strings.Count(string(after), "ignore: true") != 4 {
+	if after, _ := os.ReadFile(y); string(after) != string(before) || strings.Count(string(after), "ignore: true") != 5 {
 		t.Errorf("rewritten:\n%s", after)
 	}
 }
@@ -927,7 +928,7 @@ func TestReconcileStartMountSettingsTransitions(t *testing.T) {
 		}
 	})
 
-	t.Run("reverse-sshfs preserves cache and readonly names while forcing builtin driver", func(t *testing.T) {
+	t.Run("unconfined reverse-sshfs is not silently rewritten", func(t *testing.T) {
 		inst := Instance{
 			VMType:    limatype.VZ,
 			MountType: ReverseSSHFS,
@@ -938,19 +939,16 @@ func TestReconcileStartMountSettingsTransitions(t *testing.T) {
 				SSHFS:      &SSHFS{SFTPDriver: "external", Cache: &off, ReadonlyNames: []string{".git"}},
 			}},
 		}
-		var s Settings
-		reconcileStartMountSettings(&inst, ReverseSSHFS, "darwin", &s)
-		got := apply(inst, s)
-		if got.Mounts[0].SSHFS == nil || got.Mounts[0].SSHFS.SFTPDriver != "builtin" ||
-			got.Mounts[0].SSHFS.Cache == nil || *got.Mounts[0].SSHFS.Cache != false ||
-			!slices.Equal(got.Mounts[0].SSHFS.ReadonlyNames, []string{".git"}) {
-			t.Fatalf("expected preserved sshfs fields with builtin driver, got %+v", got.Mounts[0].SSHFS)
-		}
-		if inst.Mounts[0].SSHFS.SFTPDriver != "external" {
-			t.Fatal("reconcileStartMountSettings must not mutate input SSHFS struct")
-		}
-		if err := Confined(&got); err != nil {
-			t.Fatalf("Confined failed: %v", err)
+		for _, mode := range []string{"auto", ReverseSSHFS} {
+			var s Settings
+			reconcileStartMountSettings(&inst, mode, "darwin", &s)
+			if s.MountType != nil || s.VMType != nil || s.Mounts != nil {
+				t.Fatalf("mode %s unexpectedly rewrote unconfined mount: %+v", mode, s)
+			}
+			got := apply(inst, s)
+			if err := Confined(&got); !errors.Is(err, ErrUnconfined) {
+				t.Fatalf("mode %s expected ErrUnconfined, got %v", mode, err)
+			}
 		}
 	})
 

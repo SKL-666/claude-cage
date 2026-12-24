@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+import tempfile
 import time
 import uuid
 
@@ -143,12 +145,11 @@ def reverse_records(stream):
         for line in reversed(lines[1:]):
             # Read only typed events relevant to work. Messages and images
             # never enter the snapshot and are not deserialized.
-            if b'"event_msg"' not in line[:100] and b'"response_item"' not in line[:100]:
+            if b'"event_msg"' not in line[:100]:
                 continue
             if not any(token in line[:190] for token in (
                     b'"task_started"', b'"task_complete"', b'"turn_started"', b'"turn_complete"',
-                    b'"turn_aborted"', b'"function_call"', b'"function_call_output"',
-                    b'"custom_tool_call"', b'"custom_tool_call_output"')):
+                    b'"turn_aborted"')):
                 continue
             if len(line) > MAX_RECORD:
                 raise ValueError("record too large")
@@ -181,8 +182,6 @@ def rollout_status(stream, process_started):
         return None, "outside", None
     sid = str(uuid.UUID(str(meta["id"])))
     kind = "child" if child else source
-    finished_calls = set()
-    unresolved = False
     for row in reverse_records(stream):
         event = row.get("payload", {})
         name = event.get("type")
@@ -193,16 +192,10 @@ def rollout_status(stream, process_started):
                 started = event_time(row)
                 if started + 1 < process_started:
                     return (sid, kind), "unknown", None  # Reopening a crashed run cannot revive its turn.
-                return (sid, kind), "unknown" if unresolved else "running", None
-        if row["type"] == "response_item" and kind != "exec":
-            # Codex omits approval requests from its durable history. Until the
-            # live terminal confirms one, a dispatched interactive tool can be
-            # waiting for a user or executing. Neither guess can renew a lease.
-            call = event.get("call_id")
-            if name in ("function_call_output", "custom_tool_call_output") and isinstance(call, str):
-                finished_calls.add(call)
-            if name in ("function_call", "custom_tool_call") and call not in finished_calls:
-                unresolved = True
+                # A live open turn can spend its entire duration in a silent
+                # tool. Explicit foreground permission/idle reports override
+                # this fallback in applyAwakeTerminals.
+                return (sid, kind), "running", None
     return (sid, kind), "idle", None
 
 
@@ -301,14 +294,106 @@ def agy_worker_task(proc, exe, args):
     if not is_agy:
         return None
     cli_args = args[1:]
-    if any(arg in (b"server", b"daemon", b"--version", b"-V", b"--help", b"-h") for arg in cli_args):
-        return None
-    if not any(arg in (b"-p", b"--prompt", b"run", b"exec") for arg in cli_args):
-        return None
+    for arg in cli_args:
+        option = arg.split(b"=", 1)[0]
+        if option in (b"-i", b"--prompt-interactive", b"--", b"--version", b"-V", b"--help", b"-h"):
+            return None
+        if option in (b"-p", b"--prompt", b"--print"):
+            break
+    else:
+        if not cli_args or cli_args[0] not in (b"run", b"exec"):
+            return None
     fields = process_stat(proc)
     if fields is None:
         return None
     return {"state": "running", "id": opaque("agy", proc.name, fields[19].decode())}
+
+
+# Native agy hooks run inside the guest. Keep only anonymous owner keys in
+# per-user runtime storage, never prompts, tool arguments or conversation IDs.
+AGY_RUNTIME = Path("/run/user") / str(os.getuid()) / "agent-activity"
+
+
+def agy_owner(proc):
+    try:
+        if proc.stat().st_uid != os.getuid():
+            return None
+        exe = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
+        if exe.name != "agy":
+            return None
+        args = (proc / "cmdline").read_bytes().split(b"\0")
+        if len(args) > 1 and args[1] in (b"server", b"daemon", b"acp"):
+            return None
+        if agy_worker_task(proc, exe, args):
+            return None
+        fields = process_stat(proc)
+        if fields:
+            return opaque("agy-interactive", proc.name, fields[19].decode())
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def agy_clients():
+    return {key for proc in PROC.iterdir() if proc.name.isdecimal() and (key := agy_owner(proc))}
+
+
+def agy_event(event, parent):
+    kind = event.get("hookEventName")
+    if kind not in ("PreInvocation", "Stop"):
+        return
+    sid = opaque("agy-turn", str(uuid.UUID(event["conversationId"])))
+    if AGY_RUNTIME.is_symlink():
+        return
+    path = AGY_RUNTIME / sid
+    if kind == "Stop":
+        path.unlink(missing_ok=True)
+        return
+    # Embedded mode: follow the hook shell to the owning interactive process.
+    # Shared-server hooks have no client PID. Bound them to the set of clients
+    # present at submission, never to the lifetime of the server itself.
+    owners = set()
+    for _ in range(12):
+        if parent <= 1:
+            break
+        proc = PROC / str(parent)
+        owner = agy_owner(proc)
+        if owner:
+            owners.add(owner)
+            break
+        fields = process_stat(proc)
+        if not fields:
+            break
+        parent = int(fields[1])
+    if not owners:
+        owners = agy_clients()
+    if not owners:
+        return
+    AGY_RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=AGY_RUNTIME, delete=False, mode="w") as tmp:
+        json.dump({"owners": sorted(owners)}, tmp)
+    os.replace(tmp.name, path)
+
+
+def agy_active_tasks():
+    if not AGY_RUNTIME.is_dir() or AGY_RUNTIME.is_symlink():
+        return
+    try:
+        paths = list(AGY_RUNTIME.iterdir())
+    except OSError:
+        return
+    if not paths:
+        return
+    clients = agy_clients()
+    for path in paths:
+        if not TERMINAL_ID.fullmatch(path.name):
+            continue
+        try:
+            owners = read_json(path, 16384)["owners"]
+            if clients.intersection(owners):
+                yield {"id": path.name, "state": "running"}
+        except (OSError, TypeError, KeyError, ValueError):
+            continue
 
 
 def snapshot():
@@ -351,6 +436,7 @@ def snapshot():
             # Linux can deny access to unrelated user processes' executable links.
             if program_is_codex(proc):
                 result["unknown"] = True
+    result["tasks"].extend(agy_active_tasks())
     result["tasks"] = list({t["id"]: t for t in result["tasks"]}.values())
     return result
 
@@ -363,4 +449,10 @@ def program_is_codex(proc):
 
 
 if __name__ == "__main__":
-    print(json.dumps(snapshot(), separators=(",", ":")))
+    if sys.argv[1:] == ["--agy-hook"]:
+        try:
+            agy_event(json.load(sys.stdin), os.getppid())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # A failed activity update must not interrupt a turn.
+    else:
+        print(json.dumps(snapshot(), separators=(",", ":")))

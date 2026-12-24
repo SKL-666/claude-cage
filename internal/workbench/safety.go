@@ -1813,6 +1813,11 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	s.mu.Lock()
 	ready, busy, last := s.ready, s.networkMonitorBlockedLocked(), s.safety.VerifiedAt
 	paused, closing := s.networkPaused, s.closing
+	// The monotonic monitor interval may pause during sleep. Refresh an
+	// expired wall-clock lease on wake even if the previous check looks recent.
+	now, cached := time.Now(), s.safety.Gate
+	wakeExpired := s.isRecentWakeLocked(now) && cached != nil && cached.Mode == cage.GateOpen &&
+		!now.Before(cached.Until.Round(0))
 	s.mu.Unlock()
 	switch {
 	case closing:
@@ -1827,7 +1832,7 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	case !ready:
 		timing.result = "environment_not_ready"
 		return
-	case time.Since(last) < 30*time.Second:
+	case !wakeExpired && now.Sub(last) < 30*time.Second:
 		timing.result = "not_due"
 		return
 	}

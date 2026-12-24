@@ -65,6 +65,10 @@ func (s *Server) startMonitors() {
 		defer s.monitors.Done()
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		// Check only the wall clock between ordinary five-second rounds.
+		// Headless sessions have no desktop wake notification.
+		sleepTick := time.NewTicker(time.Second)
+		defer sleepTick.Stop()
 		lastSleepCheck := time.Now().Round(0)
 		wake := s.wakeSafetySignal()
 		for ctx.Err() == nil {
@@ -82,11 +86,20 @@ func (s *Server) startMonitors() {
 			// Exclude monitorSafety() execution time so a slow probe is never
 			// mistaken for a host sleep jump.
 			lastSleepCheck = time.Now().Round(0)
-			select {
-			case <-ctx.Done():
-				return
-			case <-wake:
-			case <-ticker.C:
+		waitForRound:
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-wake:
+					break waitForRound
+				case <-ticker.C:
+					break waitForRound
+				case <-sleepTick.C:
+					if time.Now().Round(0).Sub(lastSleepCheck) > 20*time.Second {
+						break waitForRound
+					}
+				}
 			}
 		}
 	}()

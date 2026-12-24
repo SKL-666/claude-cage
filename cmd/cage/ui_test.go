@@ -435,3 +435,34 @@ func TestWaitForTunnelReadyAndClassifyTunnelScopeCheck(t *testing.T) {
 		t.Fatal("reconnect check script must reuse listener, auth, active.scope, and shared mount checks")
 	}
 }
+
+func TestUIOwnerOnlyMountCheck(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash unavailable")
+	}
+	_, body, found := strings.Cut(webWorkbenchEnsureScript, "check_shared_mount() {")
+	body, _, end := strings.Cut(body, "cage_ensure_body() {")
+	if !found || !end {
+		t.Fatal("missing mount check")
+	}
+	// Simulate an elevated lock holder that cannot stat the owner's mount.
+	script := `set -eu
+SUDO_UID=1000 SUDO_GID=1000
+setpriv() {
+  [ "$*" = "--reuid=1000 --regid=1000 --init-groups --no-new-privs realpath -e -- /fake/project/." ] || return 1
+  echo /fake/project
+}
+check_shared_mount() {` + strings.ReplaceAll(body, "$EUID", "0") + "\ncheck_shared_mount /fake/project\n"
+	for _, fs := range []string{"fuse.sshfs", "ext4"} {
+		table := filepath.Join(t.TempDir(), "mountinfo")
+		if err := os.WriteFile(table, []byte("10 1 0:1 / /fake/project rw - "+fs+" x rw\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bash, "-c", script)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "CAGE_MOUNTINFO_PATH=" + table}
+		if out, err := cmd.CombinedOutput(); (err == nil) != (fs == "fuse.sshfs") {
+			t.Fatalf("%s: %v %s", fs, err, out)
+		}
+	}
+}

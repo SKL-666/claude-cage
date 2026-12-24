@@ -79,7 +79,21 @@ func TestGuestStartHeadlessDefaultSkipsX11AndBrowser(t *testing.T) {
 	if !strings.Contains(guestServices, "HOST=127.0.0.1") || !strings.Contains(guestServices, "SERVER_PORT=3001") || !strings.Contains(guestServices, "auth.db") {
 		t.Fatal("guest-services.sh must configure local-only web-workbench on 127.0.0.1:3001 with auth.db")
 	}
+	if !strings.Contains(guestServices, `exec "$bin" --port 3001`) || strings.Contains(guestServices, `exec "$bin" --host`) {
+		t.Fatal("CloudCLI expects HOST in the environment, not a --host argument")
+	}
 	if strings.Contains(guestServices, "0.0.0.0") {
 		t.Fatal("guest-services.sh must not bind web-workbench to 0.0.0.0")
+	}
+}
+
+func TestWebWorkbenchOwnerOnlyProjectIsolation(t *testing.T) {
+	_, script, ok := strings.Cut(guestServices, "for mp in mask_lines:")
+	mask, rest, found := strings.Cut(script, "active_proj = guest_home")
+	if !ok || !found || strings.Contains(mask, "isdir(mp)") || !strings.Contains(mask, `run(["mount", "-t", "tmpfs"`) {
+		t.Fatal("a FUSE mount inaccessible to root must still be masked")
+	}
+	if strings.Contains(rest, "os.chdir(proj)") || !strings.Contains(rest, `"/usr/local/libexec/web-workbench-start", active_proj`) || !strings.Contains(rest, `cd -- "$1" || exit 76`) {
+		t.Fatal("the guest user must enter the project after dropping privileges")
 	}
 }

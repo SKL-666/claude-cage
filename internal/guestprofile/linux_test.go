@@ -14,8 +14,8 @@ func TestLinuxAccountsAndRoles(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	s := p.Linux("User=cage-browser\nGroup=cage-audio\nUser=cage\nsudo -H -u cage cat /home/cage/file\nsudo useradd --create-home --shell /bin/bash cage-browser\ncage-browser ALL=(cage) NOPASSWD: /usr/local/bin/tool\nsystemctl restart browser-session.service\nmessage['source'] = 'cage-browser'\naccount = pwd.getpwnam(user)\n")
-	for _, want := range []string{"User=web\n", "Group=cage-audio\n", "User=alex\n", "-u alex cat /home/alex/file", "/bin/bash web", "web ALL=(alex)", "restart browser-session.service", "message['source'] = 'cage-browser'", "'cage': 'alex', 'cage-browser': 'web'"} {
+	s := p.Linux("GUEST_USER=\"cage\"\nUser=cage-browser\nGroup=cage-audio\nUser=cage\nsudo -H -u cage cat /home/cage/file\nsudo useradd --create-home --shell /bin/bash cage-browser\ncage-browser ALL=(cage) NOPASSWD: /usr/local/bin/tool\nsystemctl restart browser-session.service\nmessage['source'] = 'cage-browser'\naccount = pwd.getpwnam(user)\n")
+	for _, want := range []string{`GUEST_USER="alex"`, "User=web\n", "Group=cage-audio\n", "User=alex\n", "-u alex cat /home/alex/file", "/bin/bash web", "web ALL=(alex)", "restart browser-session.service", "message['source'] = 'cage-browser'", "'cage': 'alex', 'cage-browser': 'web'"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("missing %q", want)
 		}

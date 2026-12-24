@@ -1152,6 +1152,7 @@ func (s *Server) runNetworkMonitorTick(ctx context.Context, skipped *int) {
 		timing.result = reason
 		return
 	}
+	s.probeRecovery(ctx, cage.ProbeRecoveryExit)
 	observed := s.observeProxyInterface(ctx)
 	timing.stage("physical_interface")
 	if ctx.Err() != nil {

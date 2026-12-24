@@ -154,7 +154,7 @@ class GuestActivityTests(unittest.TestCase):
         (proc / "stat").unlink()  # Agent was killed, even if files remain.
         self.assertEqual(([], [], False), self.sample_codex(proc))
 
-    def test_unconfirmed_tool_wait_requires_live_foreground(self):
+    def test_open_codex_turn_survives_silent_tool_until_completion(self):
         proc = self.process(45)
         path = self.writer(proc, "cli", ["task_started"])
         with path.open("a") as stream:
@@ -162,11 +162,12 @@ class GuestActivityTests(unittest.TestCase):
                 "type": "function_call", "call_id": "c", "arguments": "private"}}), file=stream)
         tasks, bindings, unknown = self.sample_codex(proc)
         self.assertFalse(unknown)
-        self.assertEqual([], tasks)
-        self.assertTrue(bindings[0]["unknown"])
+        self.assertEqual(["running"], [task["state"] for task in tasks])
+        self.assertFalse(bindings[0]["unknown"])
         self.assertEqual("c" * 32, bindings[0]["terminalId"])
         (proc / "environ").write_bytes(b"")
-        self.assertEqual(([], [], True), self.sample_codex(proc))
+        for seconds in range(0, 1801, 5):
+            self.assertEqual((tasks, [], False), self.sample_codex(proc, self.now + seconds))
         with path.open("a") as stream:
             print(json.dumps({"type": "response_item", "payload": {
                 "type": "function_call_output", "call_id": "c",
@@ -175,6 +176,56 @@ class GuestActivityTests(unittest.TestCase):
         with path.open("a") as stream:
             stream.write('{"type":"event_msg"')
         self.assertEqual(([], [], True), self.sample_codex(proc))
+
+    def test_agy_interactive_lifecycle(self):
+        runtime = self.root / "run"
+        runtime.mkdir()
+        with patch.object(activity, "AGY_RUNTIME", runtime):
+            proc = self.process(91)
+            (proc / "exe").symlink_to("/usr/local/bin/agy")
+            (proc / "cmdline").write_bytes(b"agy\0")
+            def tasks():
+                return list(activity.agy_active_tasks())
+            def event(kind, sid):
+                activity.agy_event({"hookEventName": kind, "conversationId": sid,
+                                    "lastUserInput": "sensitive example"}, 91)
+            self.assertFalse(tasks())
+            a, b = str(uuid.uuid4()), str(uuid.uuid4())
+            event("PreInvocation", a)
+            first = tasks()
+            self.assertEqual(["running"], [t["state"] for t in first])
+            for _ in range(360):
+                self.assertEqual(first, tasks())
+            event("PreInvocation", a)
+            event("PreInvocation", b)
+            self.assertEqual(2, len(tasks()))
+            for path in runtime.iterdir():
+                self.assertNotIn("sensitive", path.read_text())
+                self.assertNotIn(a, path.read_text())
+            event("Stop", b)
+            self.assertEqual(first, tasks())
+            event("Stop", a)
+            self.assertFalse(tasks())
+            event("PreInvocation", a)
+            (proc / "stat").write_bytes((proc / "stat").read_bytes().replace(b"1000", b"1001"))
+            self.assertFalse(tasks())
+            event("PreInvocation", b)
+            self.assertEqual(1, len(tasks()))
+            (proc / "stat").unlink()
+            self.assertFalse(tasks())
+
+    def test_agy_shared_server_requires_live_client(self):
+        runtime = self.root / "run"
+        runtime.mkdir()
+        with patch.object(activity, "AGY_RUNTIME", runtime):
+            for pid, cmd in [(92, b"agy\0server\0run\0"), (93, b"agy\0-i\0test\0")]:
+                p = self.process(pid)
+                (p / "exe").symlink_to("/usr/local/bin/agy")
+                (p / "cmdline").write_bytes(cmd)
+            activity.agy_event({"hookEventName": "PreInvocation", "conversationId": str(uuid.uuid4())}, 92)
+            self.assertEqual(1, len(list(activity.agy_active_tasks())))
+            (p / "stat").unlink()
+            self.assertFalse(list(activity.agy_active_tasks()))
 
     def test_route_a_codex_exec_and_agy_workers(self):
         # Ephemeral codex exec without rollout file still reports running task.
@@ -191,6 +242,10 @@ class GuestActivityTests(unittest.TestCase):
         self.assertEqual("running", task["state"])
         idle_server = activity.agy_worker_task(agy_run, Path("/usr/local/bin/agy"), [b"agy", b"server"])
         self.assertIsNone(idle_server)
+        for args in ([b"-p", b"server"], [b"--prompt=test"], [b"--print", b"task"]):
+            self.assertIsNotNone(activity.agy_worker_task(agy_run, Path("agy"), [b"agy", *args]))
+        for args in ([], [b"-i", b"exec"], [b"--prompt-interactive=test"], [b"daemon"]):
+            self.assertIsNone(activity.agy_worker_task(agy_run, Path("agy"), [b"agy", *args]))
 
 
 if __name__ == "__main__":

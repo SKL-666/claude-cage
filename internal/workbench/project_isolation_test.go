@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -70,9 +71,10 @@ func TestProjectIsolationMasksSiblingProjectsAndAllowsWorktrees(t *testing.T) {
 		t.Fatalf("expected global session to mask all 2 projects, got %+v", globalPlan)
 	}
 
-	// Single-project session has nothing to mask and returns command unchanged.
-	if none := buildProjectIsolationPlan([]string{projA}, []string{projA}); !none.empty() {
-		t.Fatalf("single project should mask nothing, got %+v", none)
+	// A terminal started before project B is added must not inherit B later.
+	first := buildProjectIsolationPlan([]string{projA}, []string{projA})
+	if projectMountMaskSetup(first) != "" || !strings.Contains(wrapProjectIsolationPlan(first, "exec sh"), "mount --make-rprivate /") {
+		t.Fatalf("first project must have a private mount tree without masking itself: %+v", first)
 	}
 	if unchanged := wrapProjectIsolationPlan(projectIsolationPlan{}, "exec claude -p ping"); unchanged != "exec claude -p ping" {
 		t.Fatalf("empty plan must not wrap with sudo unshare, got %s", unchanged)
@@ -103,5 +105,33 @@ func TestProjectIsolationMasksSiblingProjectsAndAllowsWorktrees(t *testing.T) {
 		if !strings.Contains(wrappedParent, want) {
 			t.Fatalf("wrapped ancestor isolation script missing %q:\n%s", want, wrappedParent)
 		}
+	}
+}
+
+func TestOwnerOnlyProjectMaskDoesNotRequireRootStat(t *testing.T) {
+	setup := projectMountMaskSetup(projectIsolationPlan{MaskGuestPaths: []string{"/projects/B"}})
+	for _, want := range []string{"findmnt -rn --nocanonicalize --mountpoint /projects/B", "umount -cl -- /projects/B", "\nmount -t tmpfs -o ro,size=4k,mode=0000 tmpfs /projects/B\n"} {
+		if !strings.Contains(setup, want) || strings.Contains(setup, "|| true") {
+			t.Fatalf("missing mandatory mask %q in %s", want, setup)
+		}
+	}
+}
+
+func TestProjectIsolationMasksSharesAddedBeforeUnshare(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash unavailable")
+	}
+	setup := projectMountMaskSetup(projectIsolationPlan{KnownShares: []string{"/tmp/a project", "/tmp/user's project"}})
+	const table = `1 0 0:1 / /tmp/a\040project rw - fuse.sshfs x rw
+2 0 0:2 / /tmp/user's\040project rw - fuse.sshfs x rw
+3 0 0:3 / /tmp/late\040project rw - fuse.sshfs x rw
+4 0 0:4 / /tmp/other rw - ext4 x rw
+`
+	script := "set -eu\numount() { echo detach \"$3\"; }\nmount() { echo mask \"$6\"; }\n" +
+		strings.Replace(setup, "< /proc/self/mountinfo", "<<'MOUNTS'", 1) + table + "MOUNTS\n"
+	out, err := exec.Command(bash, "-c", script).CombinedOutput()
+	if err != nil || string(out) != "detach /tmp/late project\nmask /tmp/late project\n" {
+		t.Fatalf("late share: %s %v", out, err)
 	}
 }

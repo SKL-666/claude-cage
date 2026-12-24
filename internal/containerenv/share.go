@@ -9,7 +9,8 @@ import (
 	"al.essio.dev/pkg/shellescape"
 )
 
-const ShareOptions = "slave,allow_other,cache=no,nodev,nosuid"
+const OwnerShareOptions = "slave,cache=no,nodev,nosuid"
+const ShareOptions = OwnerShareOptions + ",allow_other"
 
 // ShareMount uses the same guest mount and cleanup rules for the initial
 // transfer folder and any additional project opened through the workbench.

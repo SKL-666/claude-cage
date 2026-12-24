@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 func (s *Server) removeProject(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +157,9 @@ func (s *Server) checkProjectFoldersIdle(ctx context.Context, folders []string, 
 	}
 	if ready {
 		body, err := s.browserAction(ctx, "tabs", nil)
+		if err != nil && s.projectEditorsInactive(ctx) {
+			return nil
+		}
 		var browser struct {
 			Tabs []struct {
 				Kind      string `json:"kind"`
@@ -172,6 +176,19 @@ func (s *Server) checkProjectFoldersIdle(ctx context.Context, folders []string, 
 		}
 	}
 	return nil
+}
+
+// Headless guests have no tabs endpoint. An editor may still be running
+// independently, so require both units to be loaded and fully inactive.
+func (s *Server) projectEditorsInactive(ctx context.Context) bool {
+	for _, unit := range []string{"browser-session.service", "code-editor.service"} {
+		out, err := s.guest(ctx, "systemctl show -p LoadState -p ActiveState "+unit)
+		state := strings.Fields(string(out))
+		if err != nil || !slices.Contains(state, "LoadState=loaded") || !slices.Contains(state, "ActiveState=inactive") {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) detachProjectFolders(folders []string) {
